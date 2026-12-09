@@ -123,6 +123,40 @@ def _read_retardation(path: str) -> dict:
     return result
 
 
+def update_koc_in_retardation_file(path: str, koc_updates: dict) -> bool:
+    """v3.3: rewrite ONLY the transmissive-zone "Koc (L/kg)" line of
+    retardation_inputs.txt, keeping PFAS names, bulk density, foc and
+    every other species' Koc untouched.
+
+    koc_updates: {column index: Koc}, columns in file order
+                 0 = PFAA 1, 1 = PFAA 2, 2 = Precursor 1, 3 = Precursor 2.
+    Returns False when the file is missing or has no Koc line."""
+    if not koc_updates or not os.path.exists(path):
+        return False
+    with open(path, "r", encoding="utf-8") as fp:
+        lines = fp.readlines()
+    zone = None
+    for n, line in enumerate(lines):
+        ls = line.strip()
+        if ls.endswith("Zone"):
+            zone = ls.replace(" Zone", "")
+            continue
+        if zone == "Transmissive" and ls.startswith("Koc"):
+            parts = [x.strip() for x in ls.split(",")]
+            key, vals = parts[0], [v for v in parts[1:] if v != ""]
+            need = max(koc_updates) + 1
+            while len(vals) < need:
+                vals.append("0.0")
+            for idx, val in koc_updates.items():
+                vals[idx] = f"{float(val):g}"
+            eol = "\n" if line.endswith("\n") else ""
+            lines[n] = key + "," + ",".join(vals) + eol
+            with open(path, "w", encoding="utf-8") as fp:
+                fp.writelines(lines)
+            return True
+    return False
+
+
 def _read_transformation(path: str) -> dict:
     """Parse transformation_inputs.txt."""
     result = {}
@@ -282,23 +316,27 @@ def build_inp_data(state) -> dict:
     # v103: calibration overrides for ock(1..4).  Set by cali_1.PARAM_MAP
     # during each DDS evaluation so the optimizer can actually vary
     # PFOS/precursor retardation — previously these were no-op stubs.
-    _ov = state.get("_calib_ock2")
-    if _ov is not None:
-        try: ock2 = float(_ov)
-        except (TypeError, ValueError): pass
-    _ov = state.get("_calib_ock4")
-    if _ov is not None:
-        try: ock4 = float(_ov)
-        except (TypeError, ValueError): pass
-    if ipre == 1:
-        _ov = state.get("_calib_ock1")
-        if _ov is not None:
-            try: ock1 = float(_ov)
-            except (TypeError, ValueError): pass
-        _ov = state.get("_calib_ock3")
-        if _ov is not None:
-            try: ock3 = float(_ov)
-            except (TypeError, ValueError): pass
+    # v3.3 (v113): calibration / sensitivity rows are now "Koc of ... (ock(n))"
+    # in L/kg (= ml/g), the same quantity the §5 "Calculate Retardation
+    # Factors" popup stores in retardation_inputs.txt.  The sampled value
+    # is written to input.inp as-is; the solver derives R itself
+    # (R = 1 + bulkden*foc*Koc/porf), so a sampled porosity changes R
+    # physically.  (Before v113 the rows held R but were written as Koc.)
+    for _key, _name in (("_calib_ock2", "ock2"), ("_calib_ock4", "ock4"),
+                        ("_calib_ock1", "ock1"), ("_calib_ock3", "ock3")):
+        if _name in ("ock1", "ock3") and ipre != 1:
+            continue
+        _ov = state.get(_key)
+        if _ov is None:
+            continue
+        try:
+            _kv = max(0.0, float(_ov))
+        except (TypeError, ValueError):
+            continue
+        if _name == "ock2": ock2 = _kv
+        elif _name == "ock4": ock4 = _kv
+        elif _name == "ock1": ock1 = _kv
+        else: ock3 = _kv
 
     # dispersivity (convert if feet)
     alphax = c(state.get("V4", 3.2))

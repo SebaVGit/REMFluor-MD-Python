@@ -91,13 +91,12 @@ PARAM_MAP: Dict[str, Any] = {
         lambda s, v: s.set("_calib_volfrac", float(v)),
     "Average Diffusion Length (difflen)":
         lambda s, v: s.set("_calib_difflen", float(v)),
-    # v103: ock overrides (Koc m^3/g) for PFAA-1/2.  The label says
-    # "Retardation Factor" but the .inp field is Koc — the solver
-    # computes R = 1 + bulkden*foc*Koc/porf.  Perturbing Koc here is
-    # the only physically-meaningful way to vary retardation.
-    "Retardation Factor of PFAA-1 (ock(2))":
+    # v3.3 (v113): ock overrides = Koc (L/kg = ml/g) for PFAA-1/2, the same
+    # value as the §5 retardation popup.  The solver computes
+    # R = 1 + bulkden*foc*Koc/porf from it.
+    "Koc of PFAA-1 (ock(2))":
         lambda s, v: s.set("_calib_ock2", float(v)),
-    "Retardation Factor of PFAA-2 (ock(4))":
+    "Koc of PFAA-2 (ock(4))":
         lambda s, v: s.set("_calib_ock4", float(v)),
     "Longitudinal Dispersivity (alphax (m))":
         lambda s, v: s.set("V4", v),
@@ -113,9 +112,9 @@ PARAM_MAP: Dict[str, Any] = {
     "First order decay rate coefficient for Precursors-2 (decayf(3))":
         lambda s, v: s.set("_calib_decayf3", float(v)),
     # v103: Precursor ock overrides.
-    "Retardation Factor of Precursors-1 (ock(1))":
+    "Koc of Precursors-1 (ock(1))":
         lambda s, v: s.set("_calib_ock1", float(v)),
-    "Retardation Factor of Precursors-2 (ock(3))":
+    "Koc of Precursors-2 (ock(3))":
         lambda s, v: s.set("_calib_ock3", float(v)),
     "Multiplier to Precursor-1 Source Concentration in #7 (czero(1,n))":
         lambda s, v: _mul_source_col(s, "Z{row}", v),
@@ -438,7 +437,7 @@ def _objective_for_app(app, work_dir, exe_path) -> Callable:
 
         # Run solver
         try:
-            # v113: no cmd.exe - UNC (\\server\...) model folders work.
+            # v3.3 (v113): no cmd.exe - UNC (\\server\...) model folders work.
             cp = solver_io.run_solver(exe_path, proj, timeout=600)
             if cp.returncode != 0:
                 _log_fail(f"solver exited with code {cp.returncode}; "
@@ -1036,10 +1035,10 @@ def run(app, parent=None) -> bool:
                 try: return bool(chk[idx_in_full_list].get())
                 except Exception: return False
             ock_idx = {
-                1: label_to_idx.get("Retardation Factor of Precursors-1 (ock(1))"),
-                2: label_to_idx.get("Retardation Factor of PFAA-1 (ock(2))"),
-                3: label_to_idx.get("Retardation Factor of Precursors-2 (ock(3))"),
-                4: label_to_idx.get("Retardation Factor of PFAA-2 (ock(4))"),
+                1: label_to_idx.get("Koc of Precursors-1 (ock(1))"),
+                2: label_to_idx.get("Koc of PFAA-1 (ock(2))"),
+                3: label_to_idx.get("Koc of Precursors-2 (ock(3))"),
+                4: label_to_idx.get("Koc of PFAA-2 (ock(4))"),
             }
             any_ock = any(_is_checked(i) for i in ock_idx.values())
             if any_ock:
@@ -1087,7 +1086,15 @@ def run(app, parent=None) -> bool:
                 pfaa2 = pfaa_snapshot.get("v_pfaa2") or "None"
                 pre1  = pfaa_snapshot.get("v_pfaa3") or "None"
                 pre2  = pfaa_snapshot.get("v_pfaa4") or "None"
-                with open(rp, "w", encoding="utf-8") as fp:
+                # v3.3 (v113): edit ONLY the Koc line when the file exists (keeps
+                # precursor Koc + names; the old full rewrite dropped the
+                # Precursor-1/2 Koc columns in Detailed runs).
+                from .generate_input_file import update_koc_in_retardation_file
+                if update_koc_in_retardation_file(
+                        rp, {0: koc[0], 1: koc[1], 2: koc[2], 3: koc[3]}):
+                    pass
+                else:
+                  with open(rp, "w", encoding="utf-8") as fp:
                     fp.write("PFAS Names from Excel\n")
                     fp.write(f"PFAA 1 (E38):,{pfaa1}\n")
                     fp.write(f"PFAA 2 (G38):,{pfaa2}\n")

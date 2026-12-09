@@ -836,7 +836,7 @@ def run(app, parent=None, target_dir=None) -> bool:
         pass
 
     # Step 2: spawn the Fortran solver ---------------------------------------
-    # v113: no cmd.exe (shell=True) - cmd can't use a UNC cwd
+    # v3.3 (v113): no cmd.exe (shell=True) - cmd can't use a UNC cwd
     # (\\server\share\...) and fell back to C:\Windows, so runs failed
     # when the model lived on the network.  solver_io redirects
     # input.inp / output.out from Python instead.

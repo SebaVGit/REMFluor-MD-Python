@@ -536,20 +536,53 @@ def main(workbook_path=None, sheet_name=None):
     # in the Observation Wells analysis tab instead.
 
     # Define options (filter time dropdown to every See_Results_Every years)
-    time_options_full = np.unique(np.round(df_obs[' Time'].unique() + StartY, 0))
-    if See_Results_Every and See_Results_Every > 0:
-        time_options = time_options_full[(time_options_full - StartY) % See_Results_Every == 0]
+    # v3.3 (v113): the old code rounded calendar times to WHOLE years and then
+    # used a float modulo (`% See_Results_Every == 0`).  With sub-year
+    # output (e.g. dt=0.1, npt=1 -> every 0.1 yr) that left only the
+    # start year (t=0, which is never written to the .out) -> df_obs
+    # emptied -> IndexError on x_options[0].  Now: keep the real output
+    # times (rounded to 6 dp to kill float noise) and match with a
+    # tolerance everywhere.
+    _TDEC = 6
+    df_obs[' Time'] = np.round(df_obs[' Time'].astype(float), _TDEC)
+    df_obs_MassD['Time'] = np.round(df_obs_MassD['Time'].astype(float), _TDEC)
+    if 'Time' in df_obs_D.columns:
+        df_obs_D['Time'] = np.round(df_obs_D['Time'].astype(float), _TDEC)
+    StartY = float(StartY)
+    time_options_full = np.unique(np.round(df_obs[' Time'].unique() + StartY, _TDEC))
+    if See_Results_Every and float(See_Results_Every) > 0:
+        _S = float(See_Results_Every)
+        _k = (time_options_full - StartY) / _S
+        time_options = time_options_full[np.abs(_k - np.round(_k)) < 1e-4]
         if len(time_options) == 0:
             time_options = time_options_full
     else:
         time_options = time_options_full
 
+    def _in_times(series):
+        # tolerant replacement for (series + StartY).isin(time_options)
+        cal = np.round(series.astype(float) + StartY, _TDEC)
+        return cal.isin(np.round(time_options, _TDEC))
+
     # Restrict observation data to times in the dropdown (time_options)
-    time_calendar = (df_obs[' Time'] + StartY)
-    df_obs = df_obs[time_calendar.isin(time_options)]
-    df_obs_MassD = df_obs_MassD[(df_obs_MassD['Time'] + StartY).isin(time_options)]
-    df_obs_D = df_obs_D[(df_obs_D['Time'] + StartY).isin(time_options)]
+    df_obs = df_obs[_in_times(df_obs[' Time'])]
+    df_obs_MassD = df_obs_MassD[_in_times(df_obs_MassD['Time'])]
+    if 'Time' in df_obs_D.columns:
+        df_obs_D = df_obs_D[_in_times(df_obs_D['Time'])]
     #df_obs_MW = df_obs_MW[(df_obs_MW['Time yr'] + StartY).isin(time_options)]
+    if df_obs.empty:
+        raise RuntimeError(
+            "No concentration output matches the time-dropdown filter "
+            f"(See Results Every = {See_Results_Every} yr, start year {StartY}). "
+            "Check §11 time step / output interval and re-run the model.")
+
+    # Dropdown label precision: whole years when the interval is >= 1 yr,
+    # otherwise enough decimals to tell steps apart (0.1 -> 1 dp, 0.25 -> 2 dp).
+    _tdec_lbl = 0
+    if See_Results_Every and 0 < float(See_Results_Every) < 1:
+        _tdec_lbl = min(4, max(1, len(f"{float(See_Results_Every):.4f}".rstrip('0').split('.')[1])))
+    elif len(time_options) > 1 and np.any(np.abs(time_options - np.round(time_options)) > 1e-6):
+        _tdec_lbl = 2
 
     x_options = df_obs['X'].unique()
     y_options = df_obs['Y'].unique()
@@ -880,8 +913,8 @@ def main(workbook_path=None, sheet_name=None):
                     html.Label("⏰ Time", className="control-label", style={"fontSize": "2.0rem"}),
                     html.Div([
                         dcc.Dropdown(
-                            options=[{"label": f"{t:.0f} yr", "value": t} for t in time_options],
-                            value=time_options[0], 
+                            options=[{"label": f"{t:.{_tdec_lbl}f} yr", "value": float(t)} for t in time_options],
+                            value=float(time_options[0]), 
                             id="time-dropdown",
                             clearable=False
                         )
@@ -1029,7 +1062,7 @@ def main(workbook_path=None, sheet_name=None):
         ], className="content-wrapper"),
 
         html.Div([
-            html.P(f"© 2025 REMFluor-MD Analysis System | Last Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", 
+            html.P(f"© 2027 REMFluor-MD Analysis System | Last Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", 
                 className="footer")
         ])
     ], className="main-container")
@@ -1126,7 +1159,7 @@ def main(workbook_path=None, sheet_name=None):
         depth_series = None
         rmsle_stats = []  # Initialize RMSLE stats for all analysis types
         if analysis_type == 1:
-            df_filtered = df_obs[(df_obs[' Time'] == time_val-StartY) & (df_obs['X'] == x_val) & (df_obs['Y'] == y_val)]
+            df_filtered = df_obs[(np.abs(df_obs[' Time'] + StartY - float(time_val)) < 1e-6) & (df_obs['X'] == x_val) & (df_obs['Y'] == y_val)]
             # Compute depth from total depth and Z
             try:
                 depth_series = df_filtered['Z']
@@ -1144,7 +1177,7 @@ def main(workbook_path=None, sheet_name=None):
             xlabel = "Time (yr)"
             title = "Concentration vs. Time in T-Zone"
         elif analysis_type == 3:
-            df_filtered = df_obs[(df_obs[' Time'] == time_val-StartY) & (df_obs['Y'] == y_val) & (df_obs['Z'] == z_val)]
+            df_filtered = df_obs[(np.abs(df_obs[' Time'] + StartY - float(time_val)) < 1e-6) & (df_obs['Y'] == y_val) & (df_obs['Z'] == z_val)]
             x = df_filtered['X']
             if show_in_feet and x is not None:
                 x = x * length_display_scale
@@ -1973,6 +2006,18 @@ def main(workbook_path=None, sheet_name=None):
             # plots (types 6, 7) are not concentrations -> plain log.
             import math as _math
             _CONC_LOG_FLOOR = 1e-6  # ug/L
+            # v111: decade-only ticks (no 2/5 minor labels).  Plain numbers
+            # for 0.001-1000; powers of ten outside that range, so tiny
+            # values read as 10^-6 instead of Plotly's SI "1\u00b5" (which
+            # looked like 1 ug/L next to the "ug/L" axis title).  The list
+            # spans 1e-12..1e12; Plotly only draws ticks inside the range,
+            # so autorange, the 1e-6 floor and zooming all still work.
+            def _decade_ticks():
+                _ks = range(-12, 13)
+                _vals = [10.0 ** k for k in _ks]
+                _text = [f"{v:g}" if 1e-3 <= v <= 1e3 else f"10<sup>{k}</sup>"
+                         for k, v in zip(_ks, _vals)]
+                return dict(tickmode="array", tickvals=_vals, ticktext=_text)
             def _pos_vals(getter):
                 out = []
                 for _tr in fig.data:
@@ -2004,12 +2049,12 @@ def main(workbook_path=None, sheet_name=None):
                 return [_math.log10(lo), _math.log10(hi * 1.5)]
             if analysis_type == 1:
                 _rng = _log_range(lambda t: t.x)
-                fig.update_xaxes(type="log", **({"range": _rng} if _rng else {}))
+                fig.update_xaxes(type="log", **_decade_ticks(), **({"range": _rng} if _rng else {}))
             elif analysis_type in (2, 3, 4, 5):
                 _rng = _log_range(lambda t: t.y)
-                fig.update_yaxes(type="log", **({"range": _rng} if _rng else {}))
+                fig.update_yaxes(type="log", **_decade_ticks(), **({"range": _rng} if _rng else {}))
             else:
-                fig.update_yaxes(type="log")
+                fig.update_yaxes(type="log", **_decade_ticks())
         elif analysis_type == 1:
             # Concentration on x (μg/L): show thousandths when linear
             fig.update_xaxes(tickformat=".3f")

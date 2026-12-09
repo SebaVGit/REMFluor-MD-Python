@@ -1,7 +1,7 @@
 """
 solver_io.py — launch the REMFluor Fortran solver WITHOUT cmd.exe.
 
-v113: Previously every caller did
+v3.3: Previously every caller did
 
     subprocess.Popen('"exe" < "input.inp" > "output.out"',
                      shell=True, cwd=model_dir)

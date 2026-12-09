@@ -374,18 +374,28 @@ _CALIB_PARAMS = [
     "Effective Porosity (porf)",
     "Transmissive Fraction of Model (volfrac)",
     "Average Diffusion Length (difflen)",
-    "Retardation Factor of PFAA-1 (ock(2))",
-    "Retardation Factor of PFAA-2 (ock(4))",
+    "Koc of PFAA-1 (ock(2))",
+    "Koc of PFAA-2 (ock(4))",
     "Longitudinal Dispersivity (alphax (m))",
     "Multiplier to PFAA-1 Source Concentration in #7 (czero(2,n))",
     "Multiplier to PFAA-2 Source Concentration in #7 (czero(4,n))",
     "First order decay rate coefficient for Precursors-1 (decayf(1))",
     "First order decay rate coefficient for Precursors-2 (decayf(3))",
-    "Retardation Factor of Precursors-1 (ock(1))",
-    "Retardation Factor of Precursors-2 (ock(3))",
+    "Koc of Precursors-1 (ock(1))",
+    "Koc of Precursors-2 (ock(3))",
     "Multiplier to Precursor-1 Source Concentration in #7 (czero(1,n))",
     "Multiplier to Precursor-2 Source Concentration in #7 (czero(3,n))",
 ]
+
+
+# v3.3 (v113): retardation rows switched from R (-) to Koc (L/kg).  Old label
+# for each new one, used only when reading pre-v113 optimal_model.txt.
+_LEGACY_KOC_LABELS = {
+    "Koc of PFAA-1 (ock(2))":       "Retardation Factor of PFAA-1 (ock(2))",
+    "Koc of PFAA-2 (ock(4))":       "Retardation Factor of PFAA-2 (ock(4))",
+    "Koc of Precursors-1 (ock(1))": "Retardation Factor of Precursors-1 (ock(1))",
+    "Koc of Precursors-2 (ock(3))": "Retardation Factor of Precursors-2 (ock(3))",
+}
 
 
 def _active_dir():
@@ -665,6 +675,15 @@ def _load_optimal_model(app, path):
                 if i >= min(len(chk), len(lo), len(mid), len(hi)):
                     break
                 row = rows_by_label.get(label)
+                if not row and label in _LEGACY_KOC_LABELS:
+                    # v3.3 (v113): pre-v113 files stored these rows as R (-).
+                    # Keep the checkbox only; Mid comes live from the
+                    # Koc in retardation_inputs.txt, Low/High re-seed.
+                    _old = rows_by_label.get(_LEGACY_KOC_LABELS[label])
+                    if _old:
+                        try: chk[i].set(str(_old.get("use", "")).lower() == "true")
+                        except Exception: pass
+                    continue
                 if not row:
                     continue
                 try: chk[i].set(str(row.get("use", "")).lower() == "true")
@@ -1609,7 +1628,7 @@ def run_script(macro_name, extra_args=None):
     if macro_name == "Authors":
         messagebox.showinfo(
             "REMFluor-MD Authors",
-            "REMFluor-MD v3.2\n\n"
+            "REMFluor-MD v3.3\n\n"
             "Singh et al. (2025)\n"
             "Falta et al. (2025)\n\n"
             "ESTCP – Environmental Security Technology Certification Program"
@@ -2194,7 +2213,7 @@ def _load_logo_image(target_height: int = 50):
 class REMFluorApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("REMFluor-MD Model Input Screen  v3.2")
+        self.title("REMFluor-MD Model Input Screen  v3.3")
         # v110b: session start time — Save_Data's recovery sweep only
         # picks up sidecar files written during THIS session.
         import time as _time
@@ -3708,7 +3727,7 @@ class REMFluorApp(tk.Tk):
                  font=FONT_TITLE, fg=FG_TITLE, bg=BG_HEADER_BAR
                  ).pack(side="left")
 
-        tk.Label(bar, text="Vers. 3.2",
+        tk.Label(bar, text="Vers. 3.3",
                  font=FONT_VERSION, fg=FG_TITLE, bg=BG_HEADER_BAR
                  ).pack(side="left", padx=10)
 
@@ -6173,8 +6192,8 @@ class REMFluorApp(tk.Tk):
             ("Effective Porosity (porf)",                  "", "", "", "(-)",        "Section 3"),
             ("Transmissive Fraction of Model (volfrac)",   "", "", "", "(-)",        "Section 4"),
             ("Average Diffusion Length (difflen)",         "", "", "", "(m)",        "Section 4"),
-            ("Retardation Factor of PFAA-1 (ock(2))",      "", "", "", "(-)",        "Section 5"),
-            ("Retardation Factor of PFAA-2 (ock(4))",      "", "", "", "(-)",        "Section 5"),
+            ("Koc of PFAA-1 (ock(2))",                     "", "", "", "(L/kg)",     "Section 5"),
+            ("Koc of PFAA-2 (ock(4))",                     "", "", "", "(L/kg)",     "Section 5"),
             ("Longitudinal Dispersivity (alphax (m))",     "", "", "", "(m)",        "Section 6"),
             ("Multiplier to PFAA-1 Source Concentration in #7 (czero(2,n))",
                                                             "", "", "", "x(Ct)",      "Section 7"),
@@ -6186,10 +6205,10 @@ class REMFluorApp(tk.Tk):
                                                             "", "", "", "(per year)", "Section 5"),
             ("First order decay rate coefficient for Precursors-2 (decayf(3))",
                                                             "", "", "", "(per year)", "Section 5"),
-            ("Retardation Factor of Precursors-1 (ock(1))",
-                                                            "", "", "", "(-)",        "Section 5"),
-            ("Retardation Factor of Precursors-2 (ock(3))",
-                                                            "", "", "", "(-)",        "Section 5"),
+            ("Koc of Precursors-1 (ock(1))",
+                                                            "", "", "", "(L/kg)",     "Section 5"),
+            ("Koc of Precursors-2 (ock(3))",
+                                                            "", "", "", "(L/kg)",     "Section 5"),
             ("Multiplier to Precursor-1 Source Concentration in #7 (czero(1,n))",
                                                             "", "", "", "x(Ct)",      "Section 7"),
             ("Multiplier to Precursor-2 Source Concentration in #7 (czero(3,n))",
@@ -6505,6 +6524,19 @@ class REMFluorApp(tk.Tk):
                 return f"{v:g}"
             return ""
 
+        def _src_koc(col):
+            # v3.3 (v113): Koc rows read the §5 retardation popup's Koc
+            # (retardation_inputs.txt, L/kg) — columns in file order
+            # 0 PFAA-1, 1 PFAA-2, 2 Precursor-1, 3 Precursor-2.
+            def _f():
+                try:
+                    _rb, _ft, _fl, koc = self._read_retardation_file()
+                    v = koc[col] if col < len(koc) else None
+                    return "" if v is None else f"{float(v):g}"
+                except Exception:
+                    return ""
+            return _f
+
         SRC_MAP = {
             "Source Start Year (nt)":                                              self.v_yr_start,
             "Hydraulic Conductivity (k)":                                          _src_K,
@@ -6512,15 +6544,15 @@ class REMFluorApp(tk.Tk):
             "Effective Porosity (porf)":                                           self.v_porf,
             "Transmissive Fraction of Model (volfrac)":                            _src_volfrac,
             "Average Diffusion Length (difflen)":                                  _src_difflen,
-            "Retardation Factor of PFAA-1 (ock(2))":                               self.v_ret_trans1,
-            "Retardation Factor of PFAA-2 (ock(4))":                               self.v_ret_trans2,
+            "Koc of PFAA-1 (ock(2))":                                                 _src_koc(0),
+            "Koc of PFAA-2 (ock(4))":                                                 _src_koc(1),
             "Longitudinal Dispersivity (alphax (m))":                              self.v_alpha_l,
             "Multiplier to PFAA-1 Source Concentration in #7 (czero(2,n))":        None,
             "Multiplier to PFAA-2 Source Concentration in #7 (czero(4,n))":        None,
             "First order decay rate coefficient for Precursors-1 (decayf(1))":     None,
             "First order decay rate coefficient for Precursors-2 (decayf(3))":     None,
-            "Retardation Factor of Precursors-1 (ock(1))":                         self.v_ret_trans3,
-            "Retardation Factor of Precursors-2 (ock(3))":                         self.v_ret_trans4,
+            "Koc of Precursors-1 (ock(1))":                                           _src_koc(2),
+            "Koc of Precursors-2 (ock(3))":                                           _src_koc(3),
             "Multiplier to Precursor-1 Source Concentration in #7 (czero(1,n))":   None,
             "Multiplier to Precursor-2 Source Concentration in #7 (czero(3,n))":   None,
         }
@@ -6585,11 +6617,11 @@ class REMFluorApp(tk.Tk):
         REVERSE_MAP = {
             "Source Start Year (nt)":                  self.v_yr_start,
             "Effective Porosity (porf)":               self.v_porf,
-            "Retardation Factor of PFAA-1 (ock(2))":   self.v_ret_trans1,
-            "Retardation Factor of PFAA-2 (ock(4))":   self.v_ret_trans2,
+            # v3.3 (v113): "Koc of PFAA-1 (ock(2))" written via retardation_inputs.txt in _push_calib_mids_to_inputs
+            # v3.3 (v113): "Koc of PFAA-2 (ock(4))" written via retardation_inputs.txt in _push_calib_mids_to_inputs
             "Longitudinal Dispersivity (alphax (m))":  self.v_alpha_l,
-            "Retardation Factor of Precursors-1 (ock(1))": self.v_ret_trans3,
-            "Retardation Factor of Precursors-2 (ock(3))": self.v_ret_trans4,
+            # v3.3 (v113): "Koc of Precursors-1 (ock(1))" written via retardation_inputs.txt in _push_calib_mids_to_inputs
+            # v3.3 (v113): "Koc of Precursors-2 (ock(3))" written via retardation_inputs.txt in _push_calib_mids_to_inputs
         }
         # i and the multiplier rows are deliberately NOT in
         # REVERSE_MAP — i is captured in gwvelocity_inputs.txt by
@@ -6663,6 +6695,35 @@ class REMFluorApp(tk.Tk):
 
             Sets self._calib_pushing during the writes so source-cell
             traces don't fight us."""
+            # v3.3 (v113): Koc rows (CHECKED only, as in cali_1) -> the §5
+            # retardation file in the active folder, then recompute the
+            # §5 R boxes from it.  Done before the generic loop so the
+            # trailing Mid refresh reads the new Koc back.
+            try:
+                _koc_cols = {"Koc of PFAA-1 (ock(2))": 0,
+                             "Koc of PFAA-2 (ock(4))": 1,
+                             "Koc of Precursors-1 (ock(1))": 2,
+                             "Koc of Precursors-2 (ock(3))": 3}
+                _mid = getattr(self, "v_calib_mid", [])
+                _chk = getattr(self, "v_calib_chk", [])
+                _upd = {}
+                for _i, _lbl in enumerate(_CALIB_PARAMS):
+                    if _lbl not in _koc_cols or _i >= len(_mid) or _i >= len(_chk):
+                        continue
+                    try:
+                        if not bool(_chk[_i].get()):
+                            continue
+                        _upd[_koc_cols[_lbl]] = float(
+                            str(_mid[_i].get()).replace(",", "").strip())
+                    except Exception:
+                        continue
+                if _upd:
+                    _rp = os.path.join(_active_dir(), "retardation_inputs.txt")
+                    if generate_input_file.update_koc_in_retardation_file(_rp, _upd):
+                        try: self._on_pfaa_change()
+                        except Exception: pass
+            except Exception as _kexc:
+                print(f"[push] Koc -> retardation_inputs.txt failed: {_kexc}")
             self._calib_pushing = True
             try:
                 mid = getattr(self, "v_calib_mid", [])
@@ -6733,6 +6794,15 @@ class REMFluorApp(tk.Tk):
             self.v_darcy.trace_add("write", _refresh_all_mids)
         except Exception:
             pass
+        # v3.3 (v113): Koc rows are callable sources (retardation_inputs.txt).
+        # The §5 popup / species change rewrites the R boxes right after
+        # saving the file, so trace those to keep the Koc Mid live.
+        for _rv in (self.v_ret_trans1, self.v_ret_trans2,
+                    self.v_ret_trans3, self.v_ret_trans4):
+            try:
+                _rv.trace_add("write", _refresh_all_mids)
+            except Exception:
+                pass
 
         # ── Initial baseline seed for rows without a §StringVar ──────
         # _refresh_one_mid is deferential and won't auto-fill these.

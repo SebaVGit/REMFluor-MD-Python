@@ -218,7 +218,8 @@ def make_samples(x_min, x_mid, x_max, ns: int,
 # ─────────────────────────────────────────────────────────────────────
 def plume_length_from_md(md_path: str, target_ugl: float,
                          conc_col: str = "Conc2",
-                         at_time: Optional[float] = None) -> float:
+                         at_time: Optional[float] = None,
+                         return_edge: bool = False):
     """Plume length (m): furthest down-gradient distance where the
     plume-core concentration >= target_ugl, linearly interpolated
     between grid nodes.
@@ -230,19 +231,26 @@ def plume_length_from_md(md_path: str, target_ugl: float,
     crossing of the target.
 
     Returns nan if the file/column is missing, 0.0 if the target is
-    never reached (no plume above the boundary concentration)."""
+    never reached (no plume above the boundary concentration).
+
+    v3.3: with return_edge=True returns (length, hit_edge) where
+    hit_edge is True when the target concentration is still exceeded
+    in the LAST grid column, i.e. the true plume is longer than the
+    model domain and the reported length is only a lower bound."""
+    def _ret(L, edge=False):
+        return (L, edge) if return_edge else L
     import pandas as pd
     try:
         df = pd.read_csv(md_path, skipinitialspace=True)
         df.columns = [str(c).strip() for c in df.columns]
     except Exception:
-        return float("nan")
+        return _ret(float("nan"))
     if conc_col not in df.columns or "X" not in df.columns:
-        return float("nan")
+        return _ret(float("nan"))
 
     times = df["Time"].unique()
     if len(times) == 0:
-        return float("nan")
+        return _ret(float("nan"))
     t_sel = (times[-1] if at_time is None
              else times[np.argmin(np.abs(times - at_time))])
     snap = df[df["Time"] == t_sel]
@@ -252,21 +260,21 @@ def plume_length_from_md(md_path: str, target_ugl: float,
     x = prof.index.to_numpy(dtype=float)
     c = prof.to_numpy(dtype=float)
     if x.size == 0:
-        return float("nan")
+        return _ret(float("nan"))
 
     above = c >= target_ugl
     if not above.any():
-        return 0.0
+        return _ret(0.0)
     i_last = int(np.max(np.nonzero(above)))
     if i_last == len(x) - 1:
         # Plume extends to (at least) the end of the model domain.
-        return float(x[-1])
+        return _ret(float(x[-1]), True)
     # Interpolate between the last node above target and the next one.
     x0, x1 = x[i_last], x[i_last + 1]
     c0, c1 = c[i_last], c[i_last + 1]
     if c0 == c1:
-        return float(x0)
-    return float(x0 + (c0 - target_ugl) * (x1 - x0) / (c0 - c1))
+        return _ret(float(x0))
+    return _ret(float(x0 + (c0 - target_ugl) * (x1 - x0) / (c0 - c1)))
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -900,7 +908,7 @@ def run(app, parent=None) -> bool:
         row = {"run_id": run_id, "status": "ok",
                "rmse": None, "rmsle": None,
                "sim1": [None] * 7, "sim2": [None] * 7,
-               "plume": {}}
+               "plume": {}, "edge": {}}
         _apply_sample(x)
         try:
             data = generate_input_file.build_inp_data(state)
@@ -928,7 +936,7 @@ def run(app, parent=None) -> bool:
             row["status"] = "template_failed"
             return row
         try:
-            # v113: no cmd.exe - UNC (\\server\...) model folders work.
+            # v3.3 (v113): no cmd.exe - UNC (\\server\...) model folders work.
             solver_io.run_solver(exe_path, work, timeout=600)
         except Exception as exc:
             _log(f"run {run_id}: solver failed: {exc}")
@@ -966,7 +974,9 @@ def run(app, parent=None) -> bool:
         # (computed in metres, converted to the display unit).
         md = os.path.join(work, "REMFluor-MD.out")
         for key, _lbl, col in species:
-            _pl = plume_length_from_md(md, target_ugl, col, plume_t)
+            _pl, _edge = plume_length_from_md(md, target_ugl, col, plume_t,
+                                              return_edge=True)
+            row["edge"][key] = bool(_edge)
             row["plume"][key] = (_pl * len_factor
                                  if _pl is not None and math.isfinite(_pl)
                                  else _pl)
@@ -1049,6 +1059,8 @@ def run(app, parent=None) -> bool:
                         + [f"sim_PFAA2_w{i+1}" for i in range(7)])
             hdr += [f"plume_length_{key}_{len_unit}"
                     for key, _l, _c in species]
+            hdr += [f"plume_at_domain_edge_{key}"
+                    for key, _l, _c in species]
             hdr += ["status"]
 
             def _c(v):
@@ -1076,6 +1088,8 @@ def run(app, parent=None) -> bool:
                                  + [_c(s) for s in r["sim2"]])
                     line += [_c(r["plume"].get(key))
                              for key, _l, _cc in species]
+                    line += [("yes" if r.get("edge", {}).get(key) else "no")
+                             for key, _l, _cc in species]
                     line += [r["status"]]
                     wtr.writerow(line)
         except Exception as exc:
@@ -1087,8 +1101,13 @@ def run(app, parent=None) -> bool:
         #     species (PFAAs + Precursors in Detailed mode).
         #  2. rmse_histogram.png — single panel (one fit metric for
         #     the whole model, all wells/species together).
+        try:
+            _end_y = int(float(baseline.get("E19")))
+        except Exception:
+            _end_y = None
         time_label = (f"year {plume_year}" if plume_year is not None
-                      else "end of simulation")
+                      else ("end of simulation" if _end_y is None
+                            else f"end of simulation ({_end_y})"))
         png_msgs = []
         try:
             series = []
@@ -1115,6 +1134,22 @@ def run(app, parent=None) -> bool:
                     f"P95={st3['p95']:.3g}")
         except Exception as exc:
             _log(f"PNG write failed: {exc}")
+        # v3.3 (v113): domain-limited plumes.  If the target concentration is
+        # still exceeded in the last grid column the "length" is just the
+        # model length — a lower bound, not a result.  Say so loudly.
+        for key, lbl, _cc in species:
+            n_edge = sum(1 for r in results if r["status"] == "ok"
+                         and r.get("edge", {}).get(key))
+            if n_edge:
+                frac = 100.0 * n_edge / max(1, n_ok)
+                msg = (f"WARNING ({lbl}): {n_edge} of {n_ok} runs "
+                       f"({frac:.0f}%) still exceed the target at the "
+                       f"downgradient END of the model domain — those "
+                       f"plume lengths are only a lower bound.  Extend the "
+                       f"model X length and/or check the plume year / end "
+                       f"year.")
+                png_msgs.append(msg)
+                _log(msg)
         # v112d: figures are a core deliverable — if they were skipped
         # (matplotlib missing from the frozen build), SAY SO in the
         # completion popup instead of a console print nobody sees.
