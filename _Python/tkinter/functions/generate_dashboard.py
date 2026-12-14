@@ -2017,7 +2017,20 @@ def main(workbook_path=None, sheet_name=None):
                 _vals = [10.0 ** k for k in _ks]
                 _text = [f"{v:g}" if 1e-3 <= v <= 1e3 else f"10<sup>{k}</sup>"
                          for k, v in zip(_ks, _vals)]
-                return dict(tickmode="array", tickvals=_vals, ticktext=_text)
+                # Subdivide each decade without changing the custom labels.
+                _minor_vals = [digit * base for base in _vals[:-1]
+                               for digit in range(2, 10)]
+                return dict(
+                    tickmode="array", tickvals=_vals, ticktext=_text,
+                    ticks="outside", ticklen=6, tickcolor="#596975",
+                    gridcolor="rgba(28, 110, 172, 0.22)",
+                    minor=dict(
+                        tickmode="array", tickvals=_minor_vals,
+                        ticks="outside", ticklen=3, tickcolor="#758490",
+                        showgrid=True, gridcolor="rgba(90, 105, 120, 0.11)",
+                        gridwidth=1,
+                    ),
+                )
             def _pos_vals(getter):
                 out = []
                 for _tr in fig.data:
