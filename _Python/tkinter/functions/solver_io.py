@@ -22,10 +22,37 @@ only killed cmd.exe and left the Fortran process running.
 """
 from __future__ import annotations
 import os
+import glob
 import subprocess
 
 INPUT_NAME = "input.inp"
 OUTPUT_NAME = "output.out"
+
+
+class InvalidOutput(ValueError):
+    """The solver finished without usable numerical results."""
+
+
+def validate_output(work_dir):
+    """Check chunks, including tokens spanning a read boundary."""
+    files = glob.glob(os.path.join(work_dir, "obs_well*.out"))
+    files.append(os.path.join(work_dir, "REMFluor-MD.out"))
+    for path in files:
+        try:
+            with open(path, "rb") as stream:
+                stream.readline()  # column headings
+                tail = b""
+                while chunk := stream.read(1024 * 1024):
+                    block = tail + chunk.lower()
+                    if b"nan" in block or b"inf" in block or b"***" in block:
+                        raise InvalidOutput(
+                            f"{os.path.basename(path)} contains invalid numbers. "
+                            "Check Section 7 source years, units and numerical settings.")
+                    tail = block[-3:]
+                if not tail:
+                    raise InvalidOutput(f"{os.path.basename(path)} contains no data.")
+        except OSError as exc:
+            raise InvalidOutput(f"Cannot read solver results: {exc}") from exc
 
 
 def _no_window_kwargs() -> dict:
@@ -77,5 +104,6 @@ def run_solver(exe_path: str, work_dir: str, timeout=None,
         except subprocess.TimeoutExpired:
             pass
         raise
+    validate_output(work_dir)
     return subprocess.CompletedProcess([exe_path], proc.returncode,
                                        stdout=b"", stderr=err or b"")

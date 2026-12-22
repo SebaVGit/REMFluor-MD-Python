@@ -67,6 +67,23 @@ def _copy_files(src_dir: str, dst_dir: str) -> list:
     return copied
 
 
+def _date_warning(data, additional):
+    """Compare the saved calendar range with the solver duration."""
+    try:
+        start = float(additional["start_year"])
+        end = float(additional["end_year"])
+        dt = float(data["dt"])
+        solver_end = start + dt * int(data["nt"])
+    except (KeyError, ValueError, TypeError):
+        return ""
+    # nt is truncated to whole time steps by the writer.
+    if dt <= 0 or abs(end - solver_end) < max(dt, 1e-6):
+        return ""
+    return (f"The project end year is {end:g}, but input.inp ends in {solver_end:g}.\n"
+            f"The model loaded {end:g} from store_info_additional_input.txt. "
+            "Check the end year in Section 2 and the source dates in Section 7 before running.")
+
+
 def run(app):
     """Restore from a user-selected saved folder."""
     state = get_state()
@@ -88,23 +105,6 @@ def run(app):
         messagebox.showerror("Error",
             f"input.inp not found in selected folder:\n{saved_dir}")
         return
-
-    # v107: ADOPT the loaded folder as the ACTIVE work_dir — mirrors
-    # Save Data's "one folder per model" behaviour.  Previously Load
-    # COPIED the saved sidecars into the old work_dir; one read-only
-    # destination file made the copy fail silently and the §-button
-    # popups (cell sizes, GW velocity, heterogeneity, …) kept showing
-    # the PREVIOUS model's values.  Adopting the folder means every
-    # sidecar read below, every popup, and Run Model all use the loaded
-    # model's own files — no copying, nothing stale, nothing clobbered.
-    state.work_dir = saved_dir
-    work_dir = saved_dir
-
-    # (kept for the same-folder edge case: no-ops when work_dir IS the
-    # saved folder, and still protects any legacy flow that calls run()
-    # with a divergent work_dir)
-    _clean_work_dir(work_dir, saved_dir)
-    _copy_files(saved_dir, work_dir)
 
     # Parse input.inp
     try:
@@ -132,6 +132,19 @@ def run(app):
     _uf = additional.get('unit_flag')
     if _uf in (1, 2):
         unit_flag = _uf
+
+    # A saved precursor requires Detailed mode even in older projects
+    # without a model-version field. Resolve it before mapping the cells.
+    if data.get("ipre") == 1:
+        additional["model_version"] = "Detailed Version"
+
+    # Do not clear the live form or change projects until selection and parsing succeed.
+    from . import clear_for_restore
+    clear_for_restore.run(app, delete_files=False)
+    state.work_dir = work_dir = saved_dir
+    if additional.get("model_version"):
+        detailed = str(additional["model_version"]).strip().lower().startswith("detail")
+        state.set("A8", 2 if detailed else 1)
 
     # Write parsed data into state — sets E38/G38/K38/M38 from
     # store_info_additional_input.txt's "PFAA 1:" / "PFAA 2:" lines.
@@ -239,8 +252,14 @@ def run(app):
         except Exception:
             pass
 
+    warning = _date_warning(data, additional)
+    if warning:
+        messagebox.showwarning("Data restored with conflicting dates", warning)
+        return True
+
     messagebox.showinfo("Success",
         f"Data restored from:\n{os.path.basename(saved_dir)}\n\n"
         "This is now your active model folder — Run Model will write "
         "results here, and the section buttons (cell sizes, GW velocity, "
         "heterogeneity, …) read this folder's inputs.")
+    return True

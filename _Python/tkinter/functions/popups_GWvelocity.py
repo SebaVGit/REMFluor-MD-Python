@@ -230,7 +230,9 @@ def run(app, parent=None):
         # Push to app: Section 3 Vd (m/year if meters, ft/year if feet)
         try:
             target = v_fy if units_str == "feet" else v_my
-            app.v_darcy.set(f"{target:.2f}")
+            app.v_darcy.set(f"{target:.15g}")
+            if hasattr(app, "_refresh_calib_mids"):
+                app._refresh_calib_mids(hydraulics=True)
         except Exception:
             pass
         messagebox.showinfo(

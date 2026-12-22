@@ -57,7 +57,7 @@ import numpy as np
 from . import generate_input_file
 from . import solver_io
 from .state import get_state, INPUT_TXT_FILES
-from .cali_1 import PARAM_MAP, _set_vd, _read_obs_wells, _rmsle
+from .cali_1 import _has_second_pfaa, START_YEAR, _apply_sample, _fixed_hydraulics, _read_obs_wells, _rmsle
 
 # State override keys written by PARAM_MAP setters during evaluation.
 # MUST be cleared when the run ends (success, cancel or crash) —
@@ -248,6 +248,11 @@ def plume_length_from_md(md_path: str, target_ugl: float,
     if conc_col not in df.columns or "X" not in df.columns:
         return _ret(float("nan"))
 
+    try:
+        if not np.isfinite(df[["Time", "X", conc_col]].to_numpy(dtype=float)).all():
+            return _ret(float("nan"))
+    except (KeyError, TypeError, ValueError):
+        return _ret(float("nan"))
     times = df["Time"].unique()
     if len(times) == 0:
         return _ret(float("nan"))
@@ -540,8 +545,10 @@ def run(app, parent=None) -> bool:
         except Exception:
             continue
         lo_v, hi_v = _fnum(lo_l, i), _fnum(hi_l, i)
-        if lo_v is None or hi_v is None:
-            continue
+        if lo_v is None or hi_v is None or not all(map(math.isfinite, (lo_v, hi_v))):
+            messagebox.showerror("Run Sensitivity Analysis",
+                                 f"Enter finite numeric bounds for {label} or uncheck the row.")
+            return False
         if dist == "lognormal":
             # lo_v = mu, hi_v = sigma of ln X
             if hi_v <= 0:
@@ -549,11 +556,19 @@ def run(app, parent=None) -> bool:
                 continue
         else:
             if hi_v <= lo_v:
-                continue
+                messagebox.showerror("Run Sensitivity Analysis",
+                    f"For {label}, Highest must exceed Lowest. Uncheck the row to keep it fixed.")
+                return False
         mid_v = _fnum(mid_l, i)
-        if mid_v is None or not (min(lo_v, hi_v) <= mid_v
-                                 <= max(lo_v, hi_v)):
-            mid_v = lo_v + 0.5 * (hi_v - lo_v)
+        if dist == "triangular" and (mid_v is None or not lo_v <= mid_v <= hi_v):
+            hint = ""
+            if label == "Hydraulic Conductivity (k)":
+                hint = ("\nCheck Section 3 conductivity units. Step 4 uses a yearly "
+                        "rate. A value in m/day is multiplied by 365.25 for m/year.")
+            messagebox.showerror("Check the triangular distribution",
+                f"{label} has Mid-Range {mid_v if mid_v is not None else 'blank'}. "
+                f"Enter a value between {lo_v:g} and {hi_v:g}, or adjust the bounds." + hint)
+            return False
         labels.append(label)
         x_min.append(lo_v)
         x_mid.append(mid_v)
@@ -576,6 +591,12 @@ def run(app, parent=None) -> bool:
             "Likely Values, then try again.")
         return False
 
+    try:
+        fixed = _fixed_hydraulics(_CALIB_PARAMS, labels, mid_l)
+    except ValueError as exc:
+        messagebox.showerror("Run Sensitivity Analysis", str(exc))
+        return False
+
     # ── Observed concentrations (§10) for RMSE / RMSLE ──────────────
     def _obs_list(attr):
         out = []
@@ -586,7 +607,7 @@ def run(app, parent=None) -> bool:
                 out.append(float("nan"))
         return out
     obs_pfaa1 = _obs_list("v_mw_conc")
-    obs_pfaa2 = _obs_list("v_mw_conc2")
+    obs_pfaa2 = _obs_list("v_mw_conc2") if _has_second_pfaa(app) else []
     has_any_obs = any(not math.isnan(v) for v in obs_pfaa1 + obs_pfaa2)
     if not has_any_obs:
         if not messagebox.askyesno(
@@ -791,14 +812,6 @@ def run(app, parent=None) -> bool:
     baseline = dict(state._cells)
     state.work_dir = work
 
-    try:
-        start_year = int(float(state.get("E18", 1977)))
-    except (ValueError, TypeError):
-        start_year = 1977
-    target_t_obs = max(0, sample_year - start_year)     # for RMSE rows
-    plume_t = (None if plume_year is None
-               else max(0, plume_year - start_year))    # for plume length
-
     # v110c: plume lengths are computed in METERS (solver units) but
     # reported in the USER'S display unit — CSV columns, figures and
     # progress preview all follow the §1 feet/meters selection.
@@ -818,6 +831,10 @@ def run(app, parent=None) -> bool:
         samples, dist_fallback = make_samples(x_min, x_mid, x_max, ns,
                                               settings["seed"],
                                               dist="triangular")
+
+    if START_YEAR in labels:
+        idx = labels.index(START_YEAR)
+        samples[:, idx] = np.rint(samples[:, idx])
 
     # ── Progress popup ───────────────────────────────────────────────
     root = tk.Toplevel(parent or app)
@@ -867,51 +884,26 @@ def run(app, parent=None) -> bool:
                      f"({target_ugl} ug/L)  plume_year={plume_year}  "
                      f"seed={settings['seed']}  distribution={dist}  "
                      f"plume_length_unit={len_unit}\n"
-                     f"parameters={labels}\n"
+                     f"parameters={labels} fixed_hydraulics={fixed}\n"
                      + (f"triangular fallback rows={[labels[j] for j in dist_fallback]}\n\n"
                         if dist_fallback else "\n"))
     except Exception:
         pass
 
     # ── One model evaluation ─────────────────────────────────────────
-    def _apply_sample(x):
-        state._cells.clear()
-        state._cells.update(baseline)
-        K_val = i_val = None
-        for lbl, val in zip(labels, x):
-            entry = PARAM_MAP.get(lbl)
-            if entry is None:
-                continue
-            if entry == "K":
-                K_val = float(val)
-                continue
-            if entry == "i":
-                i_val = float(val)
-                continue
-            if callable(entry):
-                try:
-                    entry(state, float(val))
-                except Exception:
-                    pass
-        if K_val is not None or i_val is not None:
-            try:
-                base_vd = float(str(baseline.get("C22", "0"))
-                                .replace(",", "").strip())
-            except Exception:
-                base_vd = 0.0
-            K = K_val if K_val is not None else (base_vd or 0.0)
-            i = i_val if i_val is not None else 1.0
-            _set_vd(state, K * i)
-
     def _run_one(run_id, x):
         """Returns a result-row dict; 'status' is 'ok' or an error tag."""
         row = {"run_id": run_id, "status": "ok",
                "rmse": None, "rmsle": None,
                "sim1": [None] * 7, "sim2": [None] * 7,
                "plume": {}, "edge": {}}
-        _apply_sample(x)
         try:
+            start = _apply_sample(state, baseline, labels, x, fixed)
+            target_t_obs = max(0, sample_year - start)
+            plume_t = None if plume_year is None else max(0, plume_year - start)
             data = generate_input_file.build_inp_data(state)
+            _log(f"run {run_id}: start_year={start}, last_source_time={data['times'][-1]}, "
+                 f"vd_m_per_year={data['vd']}, volfrac={data['volfrac']}")
         except Exception as exc:
             _log(f"run {run_id}: build_inp_data failed: {exc}")
             row["status"] = "build_failed"
@@ -938,6 +930,10 @@ def run(app, parent=None) -> bool:
         try:
             # v3.3 (v113): no cmd.exe - UNC (\\server\...) model folders work.
             solver_io.run_solver(exe_path, work, timeout=600)
+        except solver_io.InvalidOutput as exc:
+            _log(f"run {run_id}: {exc}")
+            row["status"] = "invalid_output"
+            return row
         except Exception as exc:
             _log(f"run {run_id}: solver failed: {exc}")
             row["status"] = "solver_failed"
@@ -976,6 +972,10 @@ def run(app, parent=None) -> bool:
         for key, _lbl, col in species:
             _pl, _edge = plume_length_from_md(md, target_ugl, col, plume_t,
                                               return_edge=True)
+            if _pl is None or not math.isfinite(_pl):
+                _log(f"run {run_id}: invalid plume data for {key}")
+                row.update(status="invalid_output", plume={}, edge={}, rmse=None, rmsle=None)
+                return row
             row["edge"][key] = bool(_edge)
             row["plume"][key] = (_pl * len_factor
                                  if _pl is not None and math.isfinite(_pl)
@@ -1077,7 +1077,7 @@ def run(app, parent=None) -> bool:
                 wtr.writerow(hdr)
                 for r in results:
                     line = ([r["run_id"]]
-                            + [f"{v:g}" for v in samples[r["run_id"], :]]
+                            + [f"{v:.15g}" for v in samples[r["run_id"], :]]
                             + [_c(r["rmse"]), _c(r["rmsle"])]
                             + [_c(o if not math.isnan(o) else None)
                                for o in obs_pfaa1]
@@ -1088,7 +1088,8 @@ def run(app, parent=None) -> bool:
                                  + [_c(s) for s in r["sim2"]])
                     line += [_c(r["plume"].get(key))
                              for key, _l, _cc in species]
-                    line += [("yes" if r.get("edge", {}).get(key) else "no")
+                    line += [("" if key not in r["edge"] else
+                              "yes" if r["edge"][key] else "no")
                              for key, _l, _cc in species]
                     line += [r["status"]]
                     wtr.writerow(line)
@@ -1109,6 +1110,16 @@ def run(app, parent=None) -> bool:
                       else ("end of simulation" if _end_y is None
                             else f"end of simulation ({_end_y})"))
         png_msgs = []
+        if not n_ok and n_done:
+            label.config(text="Sensitivity analysis failed")
+            detail.config(text="No valid simulations. No new histograms were generated.\n"
+                               f"Check the failed runs in {log_path}")
+            for child in btn_row.winfo_children():
+                child.destroy()
+            tk.Button(btn_row, text="Close", command=root.destroy).pack(side="left", padx=14)
+            return
+        if n_ok < n_done:
+            png_msgs.append(f"{n_done - n_ok} runs failed. Check sensitivity_log.txt.")
         try:
             series = []
             for key, lbl, _cc in species:
@@ -1164,7 +1175,8 @@ def run(app, parent=None) -> bool:
 
         cancelled = stop_flag.get("stop") and n_done < ns
         label.config(text=("Cancelled — partial results saved"
-                           if cancelled else "Sensitivity analysis complete"))
+                           if cancelled else "Sensitivity analysis failed" if not n_ok
+                           else "Sensitivity analysis complete"))
         detail.config(text=(
             f"{n_ok} of {n_done} runs succeeded.\n"
             + "\n".join(png_msgs)

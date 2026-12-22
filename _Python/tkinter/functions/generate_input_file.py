@@ -483,17 +483,29 @@ def build_inp_data(state) -> dict:
     concs3 = ([_safe_float(state.get(f"AB{8+i}"), 0) for i in range(11)]
               if (ipre == 1 and ncomp == 2) else [0]*11)                  # Precursor 2
 
-    # v108 (client request): if the LAST Section 7 source year coincides
-    # with the Section 2 end-of-simulation year (endT), push that last
-    # source point out by 5 years before writing input.inp.  This keeps
-    # the source concentration series defined past the simulation end and
-    # avoids a boundary artifact when the source ends exactly at endT.
-    # times are RELATIVE (year - startT), so the check is startT + t == endT.
-    if times:
-        _last_t = max(times)
-        if _last_t > 0 and abs((startT + _last_t) - endT) < 1e-6:
-            times = [(_t + 5) if abs(_t - _last_t) < 1e-6 else _t
-                     for _t in times]
+    # Fortran interpolates through the last interval and needs a point
+    # beyond the simulated time. Never stretch a changing final segment
+    # to cover missing years. Only active species constrain the extension.
+    duration = endT - startT
+    last = max(times)
+    if last > 0 and abs(last - duration) < 1e-6:
+        # Existing end-point convention (v108).
+        times = [t + 5 if abs(t - last) < 1e-6 else t for t in times]
+    elif last < duration and all(state.get(f"U{row}") not in (None, "")
+                                 for row in range(8, 19)):
+        active = [concs2]
+        if ncomp == 2:
+            active.append(concs4)
+        if ipre:
+            active.append(concs1)
+            if ncomp == 2:
+                active.append(concs3)
+        if times[-1] != last or any(c[-1] != c[-2] for c in active):
+            raise ValueError(
+                f"Section 7 ends in {startT + last:g} before the simulation ends "
+                f"in {endT:g}. Specify source concentrations through the end "
+                "of the simulation. The final trend cannot be extended automatically.")
+        times[-1] = _trim_num(duration + 5)
 
     # NOTE: calibration czero(*,n) multipliers are now baked into the
     # §7 cells PHYSICALLY at calibration finish + Load Optimal Data

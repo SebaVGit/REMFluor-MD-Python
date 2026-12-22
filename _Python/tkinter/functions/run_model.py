@@ -903,6 +903,12 @@ def run(app, parent=None, target_dir=None) -> bool:
             root.update_idletasks()
             if not state["dashboard_started"]:
                 state["dashboard_started"] = True
+                try:
+                    solver_io.validate_output(project)
+                except solver_io.InvalidOutput as exc:
+                    root.destroy()
+                    messagebox.showerror("Invalid solver results", str(exc))
+                    return
                 _launch_dashboard_async(workbook_path, sheet_name,
                                         label, root, mins, secs)
 

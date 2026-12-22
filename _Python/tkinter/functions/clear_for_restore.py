@@ -159,10 +159,9 @@ def run(app, delete_files: bool = True) -> list:
             except Exception: pass
         # Mid-Range column auto-populates from the source cells via
         # the deferential _refresh_calib_mids, but rows without a §
-        # StringVar (i, multipliers) need the "1" baseline seeded
+        # StringVar (multipliers) need the "1" baseline seeded
         # explicitly because the refresh leaves them alone.
         BASELINE_MID = {
-            "Hydraulic Gradient (i)":                                            "1",
             "Multiplier to PFAA-1 Source Concentration in #7 (czero(2,n))":      "1",
             "Multiplier to PFAA-2 Source Concentration in #7 (czero(4,n))":      "1",
             "Multiplier to Precursor-1 Source Concentration in #7 (czero(1,n))": "1",

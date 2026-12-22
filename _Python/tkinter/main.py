@@ -454,7 +454,12 @@ def _write_optimal_snapshot(app, folder):
         print(f"[optimal snapshot] best_calib.json read failed: {exc}")
     path = os.path.join(folder, "optimal_model.txt")
     with open(path, "w", encoding="utf-8") as fp:
-        fp.write("REMFluor-MD Optimal Model snapshot v4\n")
+        fp.write("REMFluor-MD Optimal Model snapshot v5\n")
+        if hasattr(app, "v_units"):
+            fp.write(f"units={app.v_units.get()}\n")
+        hydraulic = any(lbl in best_overrides for lbl in
+                        ("Hydraulic Conductivity (k)", "Hydraulic Gradient (i)"))
+        fp.write(f"hydraulic_fit={int(hydraulic)}\n")
         if best_rmsle_str:
             fp.write(f"Best RMSLE: {best_rmsle_str}\n")
         fp.write(f"Iterations: {app.v_n_iter.get()}\n")
@@ -492,7 +497,8 @@ def _write_optimal_snapshot(app, folder):
         except Exception as _hexc:
             print(f"[optimal snapshot] heterogeneity read failed: {_hexc}")
         fp.write("\n# Section 7 source zone (post-multiplier values)\n")
-        for col, lst in (("pfaa1", app.v_src_pfaa1),
+        for col, lst in (("years", getattr(app, "v_src_years", [])),
+                         ("pfaa1", app.v_src_pfaa1),
                          ("pfaa2", app.v_src_pfaa2),
                          ("pre1",  app.v_src_pre1),
                          ("pre2",  app.v_src_pre2)):
@@ -505,7 +511,7 @@ def _write_optimal_snapshot(app, folder):
                         len(app.v_calib_mid), len(app.v_calib_high)):
                 break
             if label in best_overrides:
-                mid_val = f"{best_overrides[label]:g}"
+                mid_val = f"{best_overrides[label]:.15g}"
             else:
                 mid_val = app.v_calib_mid[i].get()
             fp.write(f"row[{i}]\n")
@@ -589,7 +595,7 @@ def _save_calibration_inputs(app):
     return out
 
 
-def _load_optimal_model(app, path):
+def _load_optimal_model(app, path, metadata=None):
     """Read a previously-saved optimal_model.txt and push the saved
     state back into the app.  Supports both formats:
 
@@ -617,6 +623,7 @@ def _load_optimal_model(app, path):
     mid  = getattr(app, "v_calib_mid",  [])
     hi   = getattr(app, "v_calib_high", [])
 
+    info = {} if metadata is None else metadata
     src_snapshot = {}        # v2: src.<varname>=<value>
     s7_snapshot  = {}        # v3: s7.<col>[<i>]=<value>  (col = pfaa1 / pfaa2 / pre1 / pre2)
     rows_by_label = {}       # v2: label → (use, lo, mid, hi)
@@ -634,6 +641,10 @@ def _load_optimal_model(app, path):
                     if cur is not None:
                         rows_by_label[cur.get("label", "")] = cur
                         cur = None
+                    continue
+                if s.startswith(("units=", "hydraulic_fit=")):
+                    key, value = s.split("=", 1)
+                    info[key] = value.strip()
                     continue
                 if s.startswith("src."):
                     k, _, v = s.partition("=")
@@ -664,6 +675,27 @@ def _load_optimal_model(app, path):
     except Exception as exc:
         raise
 
+    # Older snapshots omit units. Never infer them from the magnitude of K.
+    saved = info.get("units")
+    if saved in ("meters", "feet") and saved != app.v_units.get():
+        factor = 0.3048 if saved == "feet" else 1 / 0.3048
+
+        def converted(value):
+            if not value.strip():
+                return value
+            return f"{float(value.replace(',', '')) * factor:.15g}"
+
+        for name in ("v_darcy", "v_alpha_l"):
+            if name in src_snapshot:
+                src_snapshot[name] = converted(src_snapshot[name])
+        for label in ("Hydraulic Conductivity (k)", "Average Diffusion Length (difflen)",
+                      "Longitudinal Dispersivity (alphax (m))"):
+            row = rows_by_label.get(label, {})
+            for field in ("lo", "mid", "hi"):
+                if field in row:
+                    row[field] = converted(row[field])
+    info["has_velocity"] = bool(src_snapshot.get("v_darcy", "").strip())
+
     # Suppress _refresh_all_mids during the push so source-cell
     # traces don't clobber freshly-loaded Mid values.
     setattr(app, "_calib_pushing", True)
@@ -689,7 +721,10 @@ def _load_optimal_model(app, path):
                 try: chk[i].set(str(row.get("use", "")).lower() == "true")
                 except Exception: pass
                 lo[i].set(row.get("lo", ""))
-                mid[i].set(row.get("mid", ""))
+                value = row.get("mid", "")
+                if label == "Source Start Year (nt)" and value:
+                    value = str(round(float(value)))
+                mid[i].set(value)
                 hi[i].set(row.get("hi", ""))
                 n += 1
         else:
@@ -716,6 +751,7 @@ def _load_optimal_model(app, path):
         # would compound on subsequent loads).
         if s7_snapshot:
             col_to_attr = {
+                "years": "v_src_years",
                 "pfaa1": "v_src_pfaa1",
                 "pfaa2": "v_src_pfaa2",
                 "pre1":  "v_src_pre1",
@@ -850,26 +886,28 @@ def run_script(macro_name, extra_args=None):
                           "_refresh_het_status", "_refresh_grid_status"):
                 cb = getattr(_app_ref, _attr, None)
                 if callable(cb):
-                    try: cb()
+                    try:
+                        if _attr == "_refresh_calib_mids":
+                            cb(hydraulics=True)
+                        else:
+                            cb()
                     except Exception: pass
             return
 
         if macro_name == "Load_Data":
-            # Step 1: clear CELLS only (v106: delete_files=False so the
-            # saved folder's sidecars survive — Save makes the saved folder
-            # the working folder, and restore_from_saved reads the sidecars
-            # from there.  Deleting them here wiped custom "Enter Your Own
-            # Value" dispersivity + PSB raw values on Load).
-            # Step 2: restore from the saved folder.
-            clear_for_restore.run(_app_ref, delete_files=False)
-            restore_from_saved.run(_app_ref)
+            if not restore_from_saved.run(_app_ref):
+                return
             # v109: refresh Mids from the restored inputs, then seed
             # blank Step-4 Low/High cells from the Mid values.
             for _attr in ("_refresh_calib_mids", "_seed_calib_ranges",
                           "_refresh_het_status", "_refresh_grid_status"):
                 cb = getattr(_app_ref, _attr, None)
                 if callable(cb):
-                    try: cb()
+                    try:
+                        if _attr == "_refresh_calib_mids":
+                            cb(hydraulics=True)
+                        else:
+                            cb()
                     except Exception: pass
             return
 
@@ -914,9 +952,7 @@ def run_script(macro_name, extra_args=None):
             from tkinter import filedialog as _fd
             from functions.state import get_state as _gs, INPUT_TXT_FILES as _SIDECARS
             try:
-                # Step 1: build input.inp in the live work_dir (always)
-                if not generate_input_file.run(_app_ref):
-                    return
+                # Choose and confirm the destination before writing any files.
                 state = _gs()
                 work_dir = state.work_dir or os.getcwd()
                 # Step 2: ask user where to save
@@ -941,6 +977,8 @@ def run_script(macro_name, extra_args=None):
                         "(Choose No to cancel, then pick a different folder "
                         "to keep both models.)"):
                         return
+                if not generate_input_file.run(_app_ref):
+                    return
                 os.makedirs(dst, exist_ok=True)
                 # Step 3: write store_info_additional_input.txt next to
                 # input.inp (UI-only fields not in the .inp).
@@ -1482,56 +1520,18 @@ def run_script(macro_name, extra_args=None):
                 f"No optimal_model.txt found in:\n{d}\n\n"
                 "Run a calibration first — it is saved automatically.")
             return
-        # Delete sidecar files first.  Otherwise _src_K / _src_i /
-        # _src_volfrac / _src_difflen would re-read those files on
-        # the next refresh and clobber the values we're about to
-        # load.  Optimal_model.txt now carries the source-cell
-        # snapshot directly, so the sidecars are no longer needed.
-        # v108: do NOT delete heterogeneity_inputs.txt -- it carries the
-        # calibrated Transmissive Fraction (volfrac) that scales the Darcy
-        # velocity (vd x volfrac).  Only gwvelocity is cleared (rewritten
-        # from the loaded K x i just below); heterogeneity is restored from
-        # the snapshot further down for exactness.
-        for sidecar in ("gwvelocity_inputs.txt",):
-            sp = os.path.join(d, sidecar)
-            if os.path.exists(sp):
-                try: os.remove(sp)
-                except Exception: pass
         try:
-            n = _load_optimal_model(_app_ref, path)
-            # Order matters here:
-            #  (1) Write gwvelocity_inputs.txt FIRST from the freshly-
-            #      loaded mid[K] + mid[i].  If we let _push run before
-            #      this, _push's trailing refresh would call _src_K
-            #      which falls back to v_darcy — and v_darcy at that
-            #      moment is the K×i product (a small number), so
-            #      mid[K] would be clobbered to the velocity instead
-            #      of the K.  By writing the sidecar first, _src_K
-            #      reads K from the sidecar and the refresh stays
-            #      consistent.
-            try:
-                label_to_idx = {lbl: i for i, lbl in
-                                enumerate(_CALIB_PARAMS)}
-                k_idx = label_to_idx.get("Hydraulic Conductivity (k)")
-                i_idx = label_to_idx.get("Hydraulic Gradient (i)")
-                mid = _app_ref.v_calib_mid
-                K_str = mid[k_idx].get().strip() if k_idx is not None else ""
-                i_str = mid[i_idx].get().strip() if i_idx is not None else "1"
-                if K_str:
-                    K = float(K_str.replace(",", ""))
-                    i_val = float(i_str.replace(",", "")) if i_str else 1.0
-                    vd_my = K * i_val
-                    vd_fy = vd_my / 0.3048
-                    gw_path = os.path.join(d, "gwvelocity_inputs.txt")
-                    with open(gw_path, "w", encoding="utf-8") as fp:
-                        fp.write("Groundwater BulkDarcy Velocity Calculator Results\n")
-                        fp.write(f"Bulk Hydraulic Conductivity Value: {K:g}\n")
-                        fp.write(f"Bulk Hydraulic Conductivity Unit: m/year\n")
-                        fp.write(f"Bulk Hydraulic Gradient: {i_val:g}\n")
-                        fp.write(f"Bulk Darcy Velocity (m/year): {vd_my:.6f}\n")
-                        fp.write(f"Bulk Darcy Velocity (ft/year): {vd_fy:.6f}\n")
-            except Exception as exc:
-                print(f"[load_optimal] gwvelocity_inputs.txt write failed: {exc}")
+            info = {}
+            n = _load_optimal_model(_app_ref, path, info)
+            if info.get("units") not in ("feet", "meters"):
+                messagebox.showwarning("Optimal model units",
+                    "This older snapshot does not record units. Values were read in "
+                    "the current units. Check the original units before running.")
+            mid = _app_ref.v_calib_mid
+            if info.get("hydraulic_fit") == "1" and all(
+                   mid[_CALIB_PARAMS.index(lbl)].get().strip() for lbl in
+                   ("Hydraulic Conductivity (k)", "Hydraulic Gradient (i)")):
+                cali_1._write_hydraulics(d, _app_ref._unit_len(), _CALIB_PARAMS, mid)
 
             # v108: restore heterogeneity_inputs.txt (volfrac + difflen)
             # from the snapshot so the vd x Transmissive Fraction scaling is
@@ -1556,14 +1556,10 @@ def run_script(macro_name, extra_args=None):
             except Exception as exc:
                 print(f"[load_optimal] heterogeneity restore failed: {exc}")
 
-            # (2) Push Mid → §1-§7 inputs.  Now that the sidecar
-            #     exists with the correct K, _push's trailing
-            #     refresh will pull K from sidecar (not v_darcy
-            #     fallback) and Mid stays correct.
+            # A saved Section 3 value may be a direct input, independent of K and i.
             cb = getattr(_app_ref, "_push_calib_mids_to_inputs", None)
             if callable(cb):
-                try: cb()
-                except Exception: pass
+                cb(restore_velocity=not info["has_velocity"])
 
             # NOTE: we deliberately DO NOT call
             # _apply_calib_multipliers_to_s7 here.  optimal_model.txt
@@ -1582,7 +1578,7 @@ def run_script(macro_name, extra_args=None):
             messagebox.showinfo("Load Optimal Data",
                                 f"Restored {n} calibration row(s) from:\n"
                                 f"{path}\n\n"
-                                "§3 v_darcy = K × i  (computed jointly).\n"
+                                "Section 3 bulk Darcy velocity restored.\n"
                                 "§5 retardation, §6 alphax, etc. restored.\n"
                                 "Click '4. Run Optimal Model' to run.")
         except Exception as exc:
@@ -1628,7 +1624,7 @@ def run_script(macro_name, extra_args=None):
     if macro_name == "Authors":
         messagebox.showinfo(
             "REMFluor-MD Authors",
-            "REMFluor-MD v3.3\n\n"
+            "REMFluor-MD v3.6\n\n"
             "Singh et al. (2025)\n"
             "Falta et al. (2025)\n\n"
             "ESTCP – Environmental Security Technology Certification Program"
@@ -1694,14 +1690,6 @@ def run_script(macro_name, extra_args=None):
             except Exception as exc:
                 messagebox.showerror("GW Velocity Calculator",
                                      f"Popup failed:\n{exc}")
-            # Refresh §calibration Step 4 K/i Mid cells now that the
-            # GW Velocity Calculator may have just written new
-            # gwvelocity_inputs.txt — _src_K / _src_i re-read the
-            # file so a refresh picks up fresh values immediately.
-            cb = getattr(_app_ref, "_refresh_calib_mids", None)
-            if callable(cb):
-                try: cb()
-                except Exception: pass
             return
         if macro_name == "LongevityTool":
             try:
@@ -2213,7 +2201,7 @@ def _load_logo_image(target_height: int = 50):
 class REMFluorApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("REMFluor-MD Model Input Screen  v3.3")
+        self.title("REMFluor-MD Model Input Screen  v3.6")
         # v110b: session start time — Save_Data's recovery sweep only
         # picks up sidecar files written during THIS session.
         import time as _time
@@ -3727,7 +3715,7 @@ class REMFluorApp(tk.Tk):
                  font=FONT_TITLE, fg=FG_TITLE, bg=BG_HEADER_BAR
                  ).pack(side="left")
 
-        tk.Label(bar, text="Vers. 3.3",
+        tk.Label(bar, text="Vers. 3.6",
                  font=FONT_VERSION, fg=FG_TITLE, bg=BG_HEADER_BAR
                  ).pack(side="left", padx=10)
 
@@ -6477,7 +6465,7 @@ class REMFluorApp(tk.Tk):
         # "leave the cell alone" — that way the calibration optimizer's
         # output (which lives only in v_calib_mid for rows without a
         # writable §StringVar) doesn't get clobbered by a refresh
-        # firing later.  Hardcoded fallbacks (i=1, multiplier=1) are
+        # firing later.  Source multiplier defaults are
         # only seeded ONCE at build time + on Paste Example / Clear,
         # never via auto-refresh.
         def _src_K():
@@ -6491,20 +6479,14 @@ class REMFluorApp(tk.Tk):
                 # instead of 18,263.  Convert to the display unit.
                 if self._unit_len() == "ft":
                     k_myr = k_myr / 0.3048
-                return f"{k_myr:g}"
-            # Fall back to v_darcy IF it has a value — else blank.
-            # (v_darcy is a registered length var, already in the
-            # display unit.)
-            try:
-                v = str(self.v_darcy.get()).strip()
-                return v if v else ""
-            except Exception:
-                return ""
+                return f"{k_myr:.15g}"
+            # Bulk velocity does not uniquely determine K.
+            return ""
 
         def _src_i():
             d = _read_gw_inputs()
             if "gradient" in d:
-                return f"{d['gradient']:g}"
+                return f"{d['gradient']:.15g}"
             return ""   # blank → don't overwrite Mid
 
         def _src_volfrac():
@@ -6592,10 +6574,12 @@ class REMFluorApp(tk.Tk):
         # model both flip this around their writes.
         self._calib_pushing = False
 
-        def _refresh_all_mids(*_):
+        def _refresh_all_mids(*_, hydraulics=False):
             if getattr(self, "_calib_pushing", False):
                 return
             for i, lbl in enumerate(_CALIB_PARAMS):
+                if not hydraulics and lbl in ("Hydraulic Conductivity (k)", "Hydraulic Gradient (i)"):
+                    continue
                 _refresh_one_mid(lbl, i)
         self._refresh_calib_mids = _refresh_all_mids
 
@@ -6684,7 +6668,7 @@ class REMFluorApp(tk.Tk):
                 # directly from optimal_model.txt v3.
         self._apply_calib_multipliers_to_s7 = _apply_calib_multipliers_to_s7
 
-        def _push_calib_mids_to_inputs():
+        def _push_calib_mids_to_inputs(changed=None, restore_velocity=True):
             """Walk the §calibration Mid column and write each cell's
             value back to the corresponding source StringVar.
 
@@ -6730,43 +6714,30 @@ class REMFluorApp(tk.Tk):
                 for i, lbl in enumerate(_CALIB_PARAMS):
                     if i >= len(mid):
                         break
+                    if lbl == "Source Start Year (nt)" and changed is not None and lbl not in changed:
+                        continue
                     target = REVERSE_MAP.get(lbl)
                     if target is None:
                         continue
                     try:
                         val = str(mid[i].get()).strip()
                         if val and val.lower() != "none":
+                            if lbl == "Source Start Year (nt)":
+                                val = str(round(float(val)))
+                                if changed is None and val == str(target.get()):
+                                    continue
                             target.set(val)
                     except Exception:
                         pass
 
-                # vd = K × i  (joint).  Read K from the K row's
-                # Mid, i from the i row's Mid, multiply, write to
-                # v_darcy.  Falls back: if i Mid is blank/missing,
-                # use 1; if K Mid is blank, leave v_darcy alone.
-                try:
-                    label_to_idx = {lbl: idx for idx, lbl in
-                                    enumerate(_CALIB_PARAMS)}
-                    k_idx = label_to_idx.get("Hydraulic Conductivity (k)")
-                    i_idx = label_to_idx.get("Hydraulic Gradient (i)")
-                    K_str = mid[k_idx].get().strip() if (k_idx is not None
-                            and k_idx < len(mid)) else ""
-                    i_str = mid[i_idx].get().strip() if (i_idx is not None
-                            and i_idx < len(mid)) else ""
-                    if K_str and K_str.lower() != "none":
-                        K = float(K_str.replace(",", ""))
-                        try:
-                            i_val = float(i_str.replace(",", "")) \
-                                    if i_str else 1.0
-                        except Exception:
-                            i_val = 1.0
-                        vd = K * i_val
-                        # Format with 4 decimals max, trailing 0s
-                        # stripped — the §3 cell looks cleaner.
-                        s = f"{vd:.4f}".rstrip("0").rstrip(".")
-                        self.v_darcy.set(s if s else "0")
-                except Exception:
-                    pass
+                # Preserve direct Darcy inputs when neither hydraulic row varied.
+                k_label = "Hydraulic Conductivity (k)"
+                i_label = "Hydraulic Gradient (i)"
+                if restore_velocity and (changed is None or k_label in changed or i_label in changed):
+                    k = mid[_CALIB_PARAMS.index(k_label)].get().replace(",", "").strip()
+                    gradient = mid[_CALIB_PARAMS.index(i_label)].get().replace(",", "").strip()
+                    if k and gradient:
+                        self.v_darcy.set(f"{float(k) * float(gradient):.15g}")
             finally:
                 self._calib_pushing = False
             try: _refresh_all_mids()
@@ -6786,14 +6757,6 @@ class REMFluorApp(tk.Tk):
                 src.trace_add("write", _refresh_all_mids)
             except Exception:
                 pass
-        # _src_K reads v_darcy via callable, so v_darcy isn't picked
-        # up by the loop above — register it explicitly so K Mid
-        # updates the moment v_darcy changes (e.g. after GW Velocity
-        # Calculator Apply, which writes the new Darcy velocity).
-        try:
-            self.v_darcy.trace_add("write", _refresh_all_mids)
-        except Exception:
-            pass
         # v3.3 (v113): Koc rows are callable sources (retardation_inputs.txt).
         # The §5 popup / species change rewrites the R boxes right after
         # saving the file, so trace those to keep the Koc Mid live.
@@ -6808,7 +6771,6 @@ class REMFluorApp(tk.Tk):
         # _refresh_one_mid is deferential and won't auto-fill these.
         # Seed once at build time so the user sees sensible defaults.
         BASELINE_MID = {
-            "Hydraulic Gradient (i)":                                              "1",
             "Multiplier to PFAA-1 Source Concentration in #7 (czero(2,n))":        "1",
             "Multiplier to PFAA-2 Source Concentration in #7 (czero(4,n))":        "1",
             "Multiplier to Precursor-1 Source Concentration in #7 (czero(1,n))":   "1",
@@ -6821,14 +6783,13 @@ class REMFluorApp(tk.Tk):
                 except Exception: pass
         # Now fire the deferential refresh so live-tracking rows
         # (year, K, porf, retardation, alphax) pull their values.
-        _refresh_all_mids()  # initial paint
+        _refresh_all_mids(hydraulics=True)  # initial paint
 
         # ── v110: unit-consistency for the length-typed Step-4 rows ──
         # Low/High are user-typed in the DISPLAY unit; register them so
         # the §1 feet/meters toggle converts them like every other
-        # length cell.  Mid is NOT registered for these rows — it is
-        # re-pulled from its (unit-aware) source by the refresh below,
-        # so registering it too would double-convert.
+        # length cell. The editable K Mid must convert without rereading
+        # the calculator file. Other Mids follow their unit-aware sources.
         _LEN_ROWS = {
             "Hydraulic Conductivity (k)":              "rate",
             "Average Diffusion Length (difflen)":      "length",
@@ -6839,6 +6800,8 @@ class REMFluorApp(tk.Tk):
                 _li = _CALIB_PARAMS.index(_lbl)
             except ValueError:
                 continue
+            if _lbl == "Hydraulic Conductivity (k)":
+                self._register_length_var(self.v_calib_mid[_li], _kind)
             for _lst in (self.v_calib_low, self.v_calib_high):
                 if _li < len(_lst):
                     self._register_length_var(_lst[_li], _kind)
@@ -6895,37 +6858,6 @@ class REMFluorApp(tk.Tk):
                     except Exception:
                         pass
         self._clear_calib_ranges = _clear_calib_ranges
-
-        # ── K ↔ i linked checkboxes ──────────────────────────────────
-        # The two go hand-in-hand for groundwater calibration: vd =
-        # K × i, so the optimizer needs both perturbed together (or
-        # neither).  Toggle one → toggle the other.  Re-entrancy
-        # guard prevents infinite loop.
-        try:
-            k_idx = _CALIB_PARAMS.index("Hydraulic Conductivity (k)")
-            i_idx = _CALIB_PARAMS.index("Hydraulic Gradient (i)")
-        except ValueError:
-            k_idx = i_idx = None
-
-        if (k_idx is not None and i_idx is not None
-                and k_idx < len(self.v_calib_chk)
-                and i_idx < len(self.v_calib_chk)):
-            self._ki_link_busy = False
-            def _link_ki(driver_idx, follower_idx):
-                def _cb(*_):
-                    if self._ki_link_busy:
-                        return
-                    self._ki_link_busy = True
-                    try:
-                        self.v_calib_chk[follower_idx].set(
-                            bool(self.v_calib_chk[driver_idx].get()))
-                    finally:
-                        self._ki_link_busy = False
-                return _cb
-            self.v_calib_chk[k_idx].trace_add("write",
-                                              _link_ki(k_idx, i_idx))
-            self.v_calib_chk[i_idx].trace_add("write",
-                                              _link_ki(i_idx, k_idx))
 
         # ── Bottom action buttons — uniform size, centered 3-row block ─
         # Every action button now uses the same width / padx / pady so the

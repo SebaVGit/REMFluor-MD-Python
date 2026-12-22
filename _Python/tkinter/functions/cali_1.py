@@ -25,6 +25,7 @@ it.
 """
 from __future__ import annotations
 
+from copy import copy
 import csv
 import glob
 import math
@@ -90,7 +91,7 @@ PARAM_MAP: Dict[str, Any] = {
     "Transmissive Fraction of Model (volfrac)":
         lambda s, v: s.set("_calib_volfrac", float(v)),
     "Average Diffusion Length (difflen)":
-        lambda s, v: s.set("_calib_difflen", float(v)),
+        lambda s, v: s.set("_calib_difflen", v * (0.3048 if s.get("AD1") == 1 else 1.0)),
     # v3.3 (v113): ock overrides = Koc (L/kg = ml/g) for PFAA-1/2, the same
     # value as the §5 retardation popup.  The solver computes
     # R = 1 + bulkden*foc*Koc/porf from it.
@@ -251,9 +252,110 @@ def _read_obs_wells(work_dir: str) -> Dict[str, List[List[float]]]:
     return out
 
 
-def _objective_for_app(app, work_dir, exe_path) -> Callable:
+START_YEAR = "Source Start Year (nt)"
+FAIL_PENALTY = -100.0
+
+
+def _fixed_hydraulics(parameters, labels, mids):
+    """Capture the unvaried Step 4 value in display units on the UI thread."""
+    sampled = {PARAM_MAP.get(label) for label in labels} & {"K", "i"}
+    if len(sampled) != 1:
+        return {}
+    for idx, label in enumerate(parameters):
+        key = PARAM_MAP.get(label)
+        if key in ("K", "i") and key not in sampled:
+            try:
+                value = float(str(mids[idx].get()).replace(",", "").strip())
+                if math.isfinite(value) and value >= 0:
+                    return {key: value}
+            except (IndexError, ValueError, TypeError, AttributeError):
+                pass
+            raise ValueError(f"Enter a non-negative, finite Mid-Range value for {label}.")
+    raise ValueError("Missing hydraulic parameter in Step 4.")
+
+
+def _save_heterogeneity(folder, length_unit, optimum):
+    """Keep the fixed partner and zone flag used during evaluation."""
+    fraction = "Transmissive Fraction of Model (volfrac)"
+    length = "Average Diffusion Length (difflen)"
+    if fraction not in optimum and length not in optimum:
+        return
+    path = os.path.join(folder, "heterogeneity_inputs.txt")
+    mdflag, volfrac, difflen = generate_input_file._read_hetero(path)
+    volfrac = optimum.get(fraction, volfrac)
+    if length in optimum:
+        difflen = optimum[length] * (0.3048 if length_unit == "ft" else 1.0)
+    with open(path, "w", encoding="utf-8") as fp:
+        fp.write("Heterogeneity Calculator Results\n")
+        fp.write(f"mdflag: {mdflag}\n")
+        fp.write(f"Transmissive Fraction of Model (-): {volfrac}\n")
+        fp.write(f"Diffusion Length (m): {difflen}\n")
+
+
+def _write_hydraulics(folder, length_unit, parameters, mids):
+    """Persist bulk values in metric units. Only the solver applies volfrac."""
+    values = {PARAM_MAP[label]: float(str(mids[j].get()).replace(",", ""))
+              for j, label in enumerate(parameters) if PARAM_MAP.get(label) in ("K", "i")}
+    k = values["K"] * (0.3048 if length_unit == "ft" else 1.0)
+    gradient = values["i"]
+    vd = k * gradient
+    if not math.isfinite(vd) or k < 0 or gradient < 0:
+        raise ValueError("Invalid hydraulic conductivity or gradient")
+    with open(os.path.join(folder, "gwvelocity_inputs.txt"), "w", encoding="utf-8") as fp:
+        fp.write("Groundwater BulkDarcy Velocity Calculator Results\n")
+        fp.write(f"Bulk Hydraulic Conductivity Value: {k:.15g}\n")
+        fp.write("Bulk Hydraulic Conductivity Unit: m/year\n")
+        fp.write(f"Bulk Hydraulic Gradient: {gradient:.15g}\n")
+        fp.write(f"Bulk Darcy Velocity (m/year): {vd:.15g}\n")
+        fp.write(f"Bulk Darcy Velocity (ft/year): {vd / 0.3048:.15g}\n")
+
+
+def _apply_sample(state, baseline, labels, x, fixed):
+    state._cells.clear()
+    state._cells.update(baseline)
+    K_val = i_val = None
+    for lbl, val in zip(labels, x):
+        entry = PARAM_MAP.get(lbl)
+        if entry is None:
+            continue
+        if entry == "K":
+            K_val = float(val)
+            continue
+        if entry == "i":
+            i_val = float(val)
+            continue
+        if callable(entry):
+            entry(state, float(val))
+    if K_val is not None or i_val is not None:
+        K = fixed["K"] if K_val is None else K_val
+        gradient = fixed["i"] if i_val is None else i_val
+        # build_inp_data converts display units and applies sampled volfrac.
+        if K < 0 or gradient < 0 or not math.isfinite(K * gradient):
+            raise ValueError("Invalid hydraulic conductivity or gradient")
+        _set_vd(state, K * gradient)
+
+    start = int(float(state.get("E18", 1977)))
+    if START_YEAR in labels:
+        # Mirror the dashboard's Section 7 refill without touching Tk variables.
+        end = float(state.get("E19"))
+        if not math.isfinite(end) or start >= end:
+            raise ValueError("Sampled start year must precede the simulation end")
+        step = (end - start) / 10
+        for j in range(11):
+            state.set(f"U{8+j}", round(start + j * step, 1))
+    return start
+
+
+def _has_second_pfaa(app):
+    field = getattr(app, "v_pfaa2", None)
+    return field is not None and str(field.get()).strip().lower() not in ("", "none")
+
+
+def _objective_for_app(app, work_dir, exe_path, labels, fixed) -> Callable:
     """Build a closure that maps a DDS x-vector to RMSLE."""
-    state = get_state()
+    # Trial values stay local even on cancellation or solver failure.
+    state = copy(get_state())
+    state._cells = dict(state._cells)
     # Snapshot UI once so we have a known-good baseline; we'll reset
     # to this between evaluations so each trial only sees DDS overrides.
     state.snapshot(app)
@@ -271,7 +373,7 @@ def _objective_for_app(app, work_dir, exe_path) -> Callable:
             obs_pfaa1.append(float(str(v.get()).replace(",", "").strip()))
         except (ValueError, TypeError, AttributeError):
             obs_pfaa1.append(float("nan"))
-    for v in getattr(app, "v_mw_conc2", [])[:7]:
+    for v in (getattr(app, "v_mw_conc2", [])[:7] if _has_second_pfaa(app) else []):
         try:
             obs_pfaa2.append(float(str(v.get()).replace(",", "").strip()))
         except (ValueError, TypeError, AttributeError):
@@ -282,15 +384,6 @@ def _objective_for_app(app, work_dir, exe_path) -> Callable:
         sample_year = int(float(str(app.v_sample_yr.get()).strip()))
     except (ValueError, TypeError, AttributeError):
         sample_year = 0
-    try:
-        start_year = int(float(state.get("E18", 1977)))
-    except (ValueError, TypeError):
-        start_year = 1977
-    target_t = max(0, sample_year - start_year)
-
-    # Parameter labels (kept in DDS x-vector order)
-    labels = _objective_for_app.labels  # set by run()
-
     # v91: replace -1e9 sentinel with a finite penalty.  The old
     # value showed up as 1,000,000,000 in run_history.csv whenever
     # the solver / template / observation comparison failed, which
@@ -298,7 +391,6 @@ def _objective_for_app(app, work_dir, exe_path) -> Callable:
     # failed eval (RMSLE of 100 in log space is huge — typical good
     # fits are 0.1–1.0) but stays human-readable.  Every failure
     # also gets logged to cali_debug.log so we can diagnose later.
-    FAIL_PENALTY = -100.0
     debug_log_path = os.path.join(work_dir, "cali_debug.log")
 
     def _log_fail(reason):
@@ -312,8 +404,7 @@ def _objective_for_app(app, work_dir, exe_path) -> Callable:
     try:
         with open(debug_log_path, "w", encoding="utf-8") as fp:
             fp.write("REMFluor-MD calibration debug log\n")
-            fp.write(f"sample_year={sample_year}, start_year={start_year}, "
-                     f"target_t={target_t}\n")
+            fp.write(f"sample_year={sample_year}, fixed_hydraulics={fixed}\n")
             fp.write(f"obs_pfaa1={obs_pfaa1}\n")
             fp.write(f"obs_pfaa2={obs_pfaa2}\n\n")
     except Exception:
@@ -328,69 +419,11 @@ def _objective_for_app(app, work_dir, exe_path) -> Callable:
         _log_fail("Pre-flight: NO observed concentrations in §10 "
                   "(v_mw_conc and v_mw_conc2 both empty/NaN).")
 
-    # Cap on what we'll allow Source Start Year to take.  If the
-    # user is calibrating "Source Start Year (nt)" and DDS proposes
-    # a year > min(U8:U18) of the source-loading times, the
-    # generate_input_file step computes negative source times
-    # (U8 - startT < 0) which the Fortran solver can't handle.
-    # We clamp the proposal to <= min(U8:U18) below.
-    try:
-        u_times = []
-        for k in range(11):
-            v = baseline.get(f"U{8 + k}")
-            if v is None: continue
-            try: u_times.append(float(str(v).replace(",", "").strip()))
-            except (ValueError, TypeError): continue
-        u_min_year = min(u_times) if u_times else None
-    except Exception:
-        u_min_year = None
-
     def _eval(x):
         import numpy as np
-        # Reset state to baseline then overlay DDS values
-        state._cells.clear()
-        state._cells.update(baseline)
-
-        # First pass: split DDS values into "joint" sentinels (K, i)
-        # vs regular setters.  K and i need to be combined into vd =
-        # K × i in a single atomic step so neither overwrites the
-        # other.
-        K_val = i_val = None
-        for lbl, val in zip(labels, x):
-            entry = PARAM_MAP.get(lbl)
-            if entry is None:
-                continue
-            if entry == "K":
-                K_val = float(val); continue
-            if entry == "i":
-                i_val = float(val); continue
-            # v91: clamp Source Start Year to <= min(U8:U18) so the
-            # input.inp source times stay non-negative.
-            if lbl == "Source Start Year (nt)" and u_min_year is not None:
-                val = min(float(val), u_min_year)
-            if callable(entry):
-                try: entry(state, float(val))
-                except Exception: pass
-
-        # If K and/or i is being calibrated, recompute vd.  When only
-        # one is checked, fall back to the baseline value of the
-        # other so the math still makes physical sense (vd = K × i).
-        if K_val is not None or i_val is not None:
-            # Baseline K and i — read from current state (fall back
-            # to v_darcy if no separate K cell exists).
-            base_vd = 0.0
-            try:
-                base_vd = float(str(baseline.get("C22", "0"))
-                                .replace(",", "").strip())
-            except Exception:
-                pass
-            K = K_val if K_val is not None else (base_vd or 0.0)
-            i = i_val if i_val is not None else 1.0
-            vd = K * i
-            _set_vd(state, vd)
-
-        # Build + write input.inp
         try:
+            start = _apply_sample(state, baseline, labels, x, fixed)
+            target_t = max(0, sample_year - start)
             data = generate_input_file.build_inp_data(state)
         except Exception as exc:
             _log_fail(f"build_inp_data failed: {exc}")
@@ -444,6 +477,9 @@ def _objective_for_app(app, work_dir, exe_path) -> Callable:
                           f"stderr_tail={(cp.stderr or b'').decode(errors='replace')[-200:]}")
                 # Don't fail — solver sometimes returns non-zero
                 # but still writes valid obs_well files.  Continue.
+        except solver_io.InvalidOutput as exc:
+            _log_fail(str(exc))
+            return FAIL_PENALTY
         except Exception as exc:
             _log_fail(f"solver subprocess failed: {exc}")
             return FAIL_PENALTY
@@ -463,10 +499,10 @@ def _objective_for_app(app, work_dir, exe_path) -> Callable:
             # row index 2 = C2well (PFAA-1), 4 = C4well (PFAA-2)
             sim_c2 = best_row[2] if len(best_row) > 2 else 0.0
             sim_c4 = best_row[4] if len(best_row) > 4 else 0.0
-            if i < len(obs_pfaa1) and not np.isnan(obs_pfaa1[i]):
+            if i < len(obs_pfaa1) and np.isfinite(obs_pfaa1[i]):
                 sims_pfaa1.append(sim_c2)
                 obss_pfaa1.append(obs_pfaa1[i])
-            if i < len(obs_pfaa2) and not np.isnan(obs_pfaa2[i]):
+            if data["ncomp"] == 2 and i < len(obs_pfaa2) and np.isfinite(obs_pfaa2[i]):
                 sims_pfaa2.append(sim_c4)
                 obss_pfaa2.append(obs_pfaa2[i])
 
@@ -518,12 +554,12 @@ def run(app, parent=None) -> bool:
             obs1.append(float(str(v.get()).replace(",", "").strip()))
         except (ValueError, TypeError, AttributeError):
             pass
-    for v in getattr(app, "v_mw_conc2", [])[:7]:
+    for v in (getattr(app, "v_mw_conc2", [])[:7] if _has_second_pfaa(app) else []):
         try:
             obs2.append(float(str(v.get()).replace(",", "").strip()))
         except (ValueError, TypeError, AttributeError):
             pass
-    if not (obs1 or obs2):
+    if not any(math.isfinite(v) for v in obs1 + obs2):
         messagebox.showerror(
             "Run Machine Based Calibration",
             "No observed concentrations in §10.\n\n"
@@ -556,7 +592,7 @@ def run(app, parent=None) -> bool:
         return s != "" and s.lower() != "none"
 
     has_pfaa1   = _has("v_pfaa1") or _has("v_pfaa2")  # PFAA-1 always present
-    has_pfaa2   = _has("v_pfaa2") and str(app.v_pfaa2.get()).strip().lower() != "none"
+    has_pfaa2   = _has_second_pfaa(app)
     has_pre1    = _has("v_pfaa3")   # K38 — Precursor 1 name (StringVar v_pfaa3)
     has_pre2    = _has("v_pfaa4")   # M38 — Precursor 2 name (StringVar v_pfaa4)
     is_simple   = (getattr(app, "active_sheet", "Detailed_2") == "Simple")
@@ -617,6 +653,12 @@ def run(app, parent=None) -> bool:
             "No applicable calibration parameters checked.\n\n"
             "Tick at least one row in §Step 4 and set a Lowest /\n"
             "Highest Likely Value, then try again.")
+        return False
+
+    try:
+        fixed = _fixed_hydraulics(_CALIB_PARAMS, labels, app.v_calib_mid)
+    except ValueError as exc:
+        messagebox.showerror("Run Machine Based Calibration", str(exc))
         return False
 
     try:
@@ -830,9 +872,10 @@ def run(app, parent=None) -> bool:
             except Exception:
                 pass
 
+    # Capture Tk inputs before the worker starts. No trial reads live UI fields.
+    obj = _objective_for_app(app, project, exe_path, labels, fixed)
     # Worker thread runs the DDS so the popup stays responsive
     result_holder = {"res": None, "err": None}
-    _objective_for_app.labels = labels  # smuggle into closure
 
     def _worker():
         # Flip the app-level "calibration in progress" flag so the
@@ -841,10 +884,15 @@ def run(app, parent=None) -> bool:
         try: setattr(app, "_cali_running", True)
         except Exception: pass
         try:
-            obj = _objective_for_app(app, project, exe_path)
             dds = DDS(obj, x_min, x_max, max_evals,
                       progress=_progress, stop_flag=stop_flag)
             res = dds.run()
+            if not math.isfinite(res["best_cost"]) or res["best_cost"] <= FAIL_PENALTY:
+                raise ValueError("No valid calibration result. Check cali_debug.log.")
+            if START_YEAR in labels:
+                idx = labels.index(START_YEAR)
+                res["best_x"][idx] = round(res["best_x"][idx])
+                res["x_history"][:, idx] = res["x_history"][:, idx].round()
             result_holder["res"] = res
         except Exception as exc:
             import traceback
@@ -908,111 +956,28 @@ def run(app, parent=None) -> bool:
             for lbl, val in zip(labels, res["best_x"]):
                 idx = label_to_idx.get(lbl)
                 if idx is not None and idx < len(mid):
-                    mid[idx].set(f"{val:g}")
-        except Exception:
-            pass
-
-        # Step 2 — write gwvelocity_inputs.txt FIRST, BEFORE _push.
-        # Reason: _push computes vd = K × i and sets v_darcy to the
-        # product (a small number).  Its trailing _refresh would then
-        # call _src_K — which falls back to v_darcy if no sidecar
-        # exists — and overwrite mid[K] with the velocity instead of
-        # K.  By writing the sidecar here first, _src_K reads K from
-        # the sidecar and the refresh is consistent.
-        try:
-            k_idx = label_to_idx.get("Hydraulic Conductivity (k)")
-            i_idx = label_to_idx.get("Hydraulic Gradient (i)")
-            k_val = i_val_str = None
-            if k_idx is not None and k_idx < len(mid):
-                try: k_val = float(mid[k_idx].get())
-                except Exception: pass
-            if i_idx is not None and i_idx < len(mid):
-                try: i_val_str = mid[i_idx].get().strip()
-                except Exception: pass
-            if k_val is not None or (i_val_str and i_val_str != ""):
-                if not i_val_str:
-                    i_val_str = "1"
-                try: i_val = float(i_val_str)
-                except Exception: i_val = 1.0
-                if k_val is None:
-                    try: k_val = float(app.v_darcy.get()) / max(i_val, 1e-12)
-                    except Exception: k_val = 0.0
-                # v110 (unit-safety): the Mid cells hold the DISPLAY
-                # unit (ft/yr when §1 is feet), but this sidecar's
-                # "Unit: m/year" line is canonical — convert before
-                # writing, otherwise a feet-mode calibration wrote a
-                # ft/yr number labelled m/year and every later reader
-                # (_src_K, generate_input_file) mis-scaled it.
-                try:
-                    _is_ft = (str(app.v_units.get()).strip().lower()
-                              == "feet")
-                except Exception:
-                    _is_ft = False
-                if _is_ft:
-                    k_val = k_val * 0.3048       # ft/yr → m/yr
-                vd_my = k_val * i_val
-                vd_fy = vd_my / 0.3048
-                gw_path = os.path.join(project, "gwvelocity_inputs.txt")
-                with open(gw_path, "w", encoding="utf-8") as fp:
-                    fp.write("Groundwater BulkDarcy Velocity Calculator Results\n")
-                    fp.write(f"Bulk Hydraulic Conductivity Value: {k_val:g}\n")
-                    fp.write(f"Bulk Hydraulic Conductivity Unit: m/year\n")
-                    fp.write(f"Bulk Hydraulic Gradient: {i_val:g}\n")
-                    fp.write(f"Bulk Darcy Velocity (m/year): {vd_my:.6f}\n")
-                    fp.write(f"Bulk Darcy Velocity (ft/year): {vd_fy:.6f}\n")
+                    mid[idx].set(f"{val:.15g}")
+            for idx, lbl in enumerate(_CALIB_PARAMS):
+                key = PARAM_MAP.get(lbl)
+                if key in fixed:
+                    mid[idx].set(f"{fixed[key]:.15g}")
         except Exception as exc:
-            print(f"[cali] gwvelocity_inputs.txt write failed: {exc}")
+            _clear_calib_overrides()
+            label.config(text="Could not apply optimal parameters")
+            detail.config(text=str(exc))
+            return
 
-        # Step 3 — v103: write heterogeneity_inputs.txt with the
-        # calibrated volfrac / difflen so Run Optimal Model picks them
-        # up.  Previously this step DELETED the sidecar (because the
-        # calibrator was a no-op for these two parameters); now that
-        # the optimizer actually varies them, we have to persist the
-        # optimum.
+        # Persist the same bulk and heterogeneity values before refreshing the UI.
         try:
-            # v104: only read Mid values when the user CHECKED these
-            # rows in Step 4.  Mid auto-populates from the input sheet
-            # for unchecked rows (e.g. v_volfrac default 0.8), and
-            # writing that back would no-op or corrupt the sidecar.
-            _chk_list = getattr(app, "v_calib_chk", [])
-            def _checked(idx_in_full_list):
-                if idx_in_full_list is None or idx_in_full_list >= len(_chk_list):
-                    return False
-                try: return bool(_chk_list[idx_in_full_list].get())
-                except Exception: return False
-            v_idx = label_to_idx.get("Transmissive Fraction of Model (volfrac)")
-            d_idx = label_to_idx.get("Average Diffusion Length (difflen)")
-            new_volfrac = new_difflen = None
-            if v_idx is not None and v_idx < len(mid) and _checked(v_idx):
-                try: new_volfrac = float(mid[v_idx].get())
-                except Exception: pass
-            if d_idx is not None and d_idx < len(mid) and _checked(d_idx):
-                try: new_difflen = float(mid[d_idx].get())
-                except Exception: pass
-            # Preserve mdflag from any existing file; default to 2.
-            mdflag = 2
-            hp = os.path.join(project, "heterogeneity_inputs.txt")
-            if os.path.exists(hp):
-                try:
-                    with open(hp) as fp:
-                        for ln in fp:
-                            if ln.strip().startswith("mdflag:"):
-                                try: mdflag = int(ln.split(":")[1].strip())
-                                except Exception: pass
-                                break
-                except Exception: pass
-            if new_volfrac is not None or new_difflen is not None:
-                # Only write if calibrator actually optimized one or both
-                # — otherwise leave the existing sidecar alone.
-                if new_volfrac is None: new_volfrac = 0.8
-                if new_difflen is None: new_difflen = 0.25
-                with open(hp, "w", encoding="utf-8") as fp:
-                    fp.write("Heterogeneity Calculator Results\n")
-                    fp.write(f"mdflag: {mdflag}\n")
-                    fp.write(f"Transmissive Fraction of Model (-): {new_volfrac}\n")
-                    fp.write(f"Diffusion Length (m): {new_difflen:.2f}\n")
+            unit = app._unit_len()
+            if any(PARAM_MAP.get(lbl) in ("K", "i") for lbl in labels):
+                _write_hydraulics(project, unit, _CALIB_PARAMS, mid)
+            _save_heterogeneity(project, unit, dict(zip(labels, res["best_x"])))
         except Exception as exc:
-            print(f"[cali] heterogeneity_inputs.txt write failed: {exc}")
+            _clear_calib_overrides()
+            label.config(text="Could not save optimal model")
+            detail.config(text=str(exc))
+            return
 
         # Step 3b — v103: write retardation_inputs.txt with the
         # calibrated Koc values so Run Optimal Model uses the new
@@ -1148,8 +1113,13 @@ def run(app, parent=None) -> bool:
         # Step 4 - push Mid -> app source cells
         cb = getattr(app, "_push_calib_mids_to_inputs", None)
         if callable(cb):
-            try: cb()
-            except Exception: pass
+            try:
+                cb(labels)
+            except Exception as exc:
+                _clear_calib_overrides()
+                label.config(text="Could not apply optimal inputs")
+                detail.config(text=str(exc))
+                return
 
         # Step 5 - bake source multipliers into Section 7 cells
         cb = getattr(app, "_apply_calib_multipliers_to_s7", None)
